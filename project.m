@@ -1,5 +1,5 @@
 %% Ground-Based Phased Array Radar Tracking 2 Air Targets (Baseline - No Jamming)
-% Uses Phased Array System Toolbox & Radar Toolbox
+% Uses Phased Array System Toolbox & Sensor Fusion and Tracking Toolbox
 clear; clc; close all;
 
 %% 1. Radar System Parameters
@@ -10,21 +10,21 @@ fs          = 10e6;             % 10 MHz sampling rate (15 m range resolution)
 prf         = 10e3;             % 10 kHz PRF (15 km unambiguous range)
 pulseWidth  = 10e-6;            % 10 us pulse width
 sweepBW     = 8e6;              % 8 MHz LFM chirp bandwidth
-numPulses   = 64;               % Pulses per CPI
-cpiTime     = numPulses / prf;  % 6.4 ms per CPI
+numPulses   = 16;               % 16 pulses per CPI
+cpiTime     = numPulses / prf;  % 1.6 ms per CPI
 numCPIs     = 60;               % Total radar scans
 scanPeriod  = 0.25;             % 0.25 s per scan (15 s total scenario)
-azGrid      = -60:2:60;         % Azimuth search sector (-60 to +60 deg)
+azGrid      = -60:1:60;         % 1-deg azimuth search grid (-60 to +60 deg from North)
 
 %% 2. Phased Array, Tx/Rx Hardware & Propagation Channel
-% 8-element Uniform Linear Array (ULA) for azimuth angle estimation
+% 8-element Uniform Linear Array (ULA) along East-West ('y'), facing North ('+x')
 numElements = 8;
 rxArray = phased.ULA( ...
     'NumElements', numElements, ...
     'ElementSpacing', lambda / 2, ...
+    'ArrayAxis', 'y', ...
     'Element', phased.IsotropicAntennaElement('FrequencyRange', [2e9 4e9]));
 
-% Waveform generator (pulse-by-pulse for easy waveform diversity later)
 waveform = phased.LinearFMWaveform( ...
     'SampleRate', fs, ...
     'PulseWidth', pulseWidth, ...
@@ -34,9 +34,8 @@ waveform = phased.LinearFMWaveform( ...
     'OutputFormat', 'Pulses', ...
     'NumPulses', 1);
 
-transmitter = phased.Transmitter('PeakPower', 150e3, 'Gain', 32);
+transmitter = phased.Transmitter('PeakPower', 25e3, 'Gain', 32); % <--- UPDATED: Prevents sidelobe saturation
 
-% Single transmit radiator (broad sector illumination) & array collector
 txElement = phased.IsotropicAntennaElement('FrequencyRange', [2e9 4e9]);
 radiator  = phased.Radiator('Sensor', txElement, 'OperatingFrequency', fc);
 collector = phased.Collector('Sensor', rxArray, 'OperatingFrequency', fc);
@@ -53,20 +52,17 @@ channel = phased.FreeSpace( ...
 
 %% 2b. Static Transmitted Waveform Preview (Computed Once Before Simulation)
 refPulse = waveform();
-reset(waveform); % Reset internal waveform state before main loop
+reset(waveform);
 
 numPulseSamples = round(pulseWidth * fs);
 pulseSlice      = refPulse(1:numPulseSamples);
 
-% Upsample by 16x for smooth, non-aliased plotting (does not affect main sim fs)
 osFactor   = 16;
 fsPlot     = fs * osFactor;
 pulseDense = resample(pulseSlice, osFactor, 1);
 tPulse_us  = (0:length(pulseDense)-1) / fsPlot * 1e6;
 
 figure('Name', 'Transmitted LFM Chirp Waveform (Static)', 'Position', [860 460 620 420]);
-
-% Top: Smooth time-domain In-Phase (I) chirp pulse
 subplot(2, 1, 1);
 plot(tPulse_us, real(pulseDense), 'b-', 'LineWidth', 1.1);
 grid on;
@@ -75,18 +71,17 @@ ylabel('Amplitude (V)');
 title(sprintf('Transmitted LFM Pulse (PW = %.0f \\mus, BW = %.1f MHz)', pulseWidth*1e6, sweepBW/1e6));
 xlim([0 pulseWidth*1e6]);
 
-% Bottom: Time-Frequency Spectrogram showing the linear upward chirp sweep
 subplot(2, 1, 2);
 spectrogram(pulseDense, 128, 120, 512, fsPlot, 'centered', 'yaxis');
-ylim([-sweepBW/1e6, sweepBW/1e6]); % Zoom cleanly onto the +/- 4 MHz chirp sweep
+ylim([-sweepBW/1e6, sweepBW/1e6]);
 title('Chirp Time-Frequency Sweep');
 
 %% 3. Ground Radar & Two Air Targets (Target 2 = Future Jammer Aircraft)
 radarPlat = phased.Platform('InitialPosition', [0; 0; 0], 'Velocity', [0; 0; 0]);
 
 % Coordinates: X = East (cross-range), Y = North (down-range), Z = Altitude (m)
-% Target 1: Strike aircraft inbound from NW
-% Target 2: Escort jammer aircraft screening from NE
+% Target 1: Strike aircraft inbound from NW (~ -20.6 deg from North)
+% Target 2: Escort jammer aircraft screening from NE (~ +21.3 deg from North)
 targetPlats = phased.Platform( ...
     'InitialPosition', [-3200,  2800; ...   % X (m)
                          8500,  7200; ...   % Y (m)
@@ -96,35 +91,27 @@ targetPlats = phased.Platform( ...
                             0,     0]);     % Vz (m/s)
 
 targets = phased.RadarTarget( ...
-    'MeanRCS', [12, 18], ...    % RCS in m^2
+    'MeanRCS', [12, 18], ...
     'OperatingFrequency', fc);
 
-%% 4. Beamformer, Range-Doppler Processor, 2D CFAR & 2D GNN Tracker
-beamformer = phased.PhaseShiftBeamformer( ...
-    'SensorArray', rxArray, ...
-    'OperatingFrequency', fc, ...
-    'DirectionSource', 'Input port', ...
-    'WeightsOutputPort', false);
+%% 4. Tapered Steering Vector, 2D CFAR & 2D GNN Tracker
+taperWin = hamming(numElements); % Suppresses ULA azimuth sidelobes to -42 dB
 
-rdResp = phased.RangeDopplerResponse( ...
-    'RangeMethod', 'Matched filter', ...
-    'PropagationSpeed', c, ...
-    'SampleRate', fs, ...
-    'DopplerFFTLengthSource', 'Property', ...
-    'DopplerFFTLength', 64, ...
-    'DopplerOutput', 'Speed', ...
-    'OperatingFrequency', fc);
+% Use phased.SteeringVector directly from rxArray with matching sign
+steerVecObj = phased.SteeringVector('SensorArray', rxArray);
+localAzGrid = -azGrid; % Clockwise from North (+Y) = -localAz around +Z
+steerMat = steerVecObj(fc, [localAzGrid; zeros(size(localAzGrid))]) / sqrt(numElements);
 
 cfar2D = phased.CFARDetector2D( ...
-    'GuardBandSize', [2 2], ...
-    'TrainingBandSize', [6 5], ...
-    'ProbabilityFalseAlarm', 1e-6);
+    'GuardBandSize', [4 10], ...
+    'TrainingBandSize', [8 12], ...
+    'ProbabilityFalseAlarm', 1e-9); % <--- UPDATED: Tighter CFAR threshold eliminates noise spikes
 
 tracker = trackerGNN( ...
     'FilterInitializationFcn', @initcvekf, ...
-    'AssignmentThreshold', 45, ...
+    'AssignmentThreshold', 80, ...
     'ConfirmationThreshold', [2 3], ...
-    'DeletionThreshold', [5 5]);
+    'DeletionThreshold', [3 3]); % <--- UPDATED: Drops coasting ghost tracks faster
 
 %% 5. Initialize Ground Radar PPI Display
 maxRangeKm = 12;
@@ -138,7 +125,6 @@ ylabel(ax, 'North / Down-Range (km)', 'Color', [0 0.9 0]);
 hTitle = title(ax, 'GROUND SURVEILLANCE RADAR  |  CLEAN (NO JAMMING)', ...
     'Color', [0 1 0], 'FontName', 'FixedWidth', 'FontSize', 11);
 
-% Draw range rings & azimuth grid lines
 thetaArc = linspace(0, pi, 200);
 for rRing = 2:2:maxRangeKm
     plot(ax, rRing*cos(thetaArc), rRing*sin(thetaArc), ':', 'Color', [0 0.45 0], 'LineWidth', 1);
@@ -152,13 +138,12 @@ for azDeg = -60:30:60
 end
 plot(ax, 0, 0, '^', 'MarkerSize', 10, 'MarkerFaceColor', [0 1 0], 'MarkerEdgeColor', 'w');
 
-% Dynamic graphics handles
 hSweep   = plot(ax, [0 0], [0 maxRangeKm], '-', 'Color', [0.2 1 0.2], 'LineWidth', 2);
 hTrail   = plot(ax, nan, nan, '.', 'Color', [0 0.55 0.2], 'MarkerSize', 6);
 hBlips   = plot(ax, nan, nan, 's', 'MarkerSize', 7, 'MarkerEdgeColor', [0 1 0], 'MarkerFaceColor', [0 0.4 0]);
 hTracks  = plot(ax, nan, nan, 'o', 'MarkerSize', 13, 'LineWidth', 2, 'Color', [0 1 1]);
 hVelVec  = quiver(ax, nan, nan, nan, nan, 0, 'Color', [0 1 1], 'LineWidth', 1.5, 'MaxHeadSize', 0.5);
-hJamLine = plot(ax, nan, nan, '--', 'Color', [1 0.25 0.25], 'LineWidth', 1.8); % Ready for jammer strobe!
+hJamLine = plot(ax, nan, nan, '--', 'Color', [1 0.25 0.25], 'LineWidth', 1.8);
 hLabels  = gobjects(0);
 
 trailX = []; trailY = [];
@@ -185,42 +170,42 @@ for cpi = 1:numCPIs
         [tgtPos, tgtVel]     = targetPlats(1 / prf);
         simTime = simTime + 1 / prf;
         
-        [~, tgtAng] = rangeangle(tgtPos, radarPos);
+        % Map world (East=X, North=Y, Up=Z) to array local frame (Boresight=+X, ArrayAxis=+Y)
+        relPos   = tgtPos - radarPos;
+        localPos = [relPos(2, :); -relPos(1, :); relPos(3, :)];
+        [~, tgtAng] = rangeangle(localPos, [0; 0; 0]);
         
-        % Radiate -> 2-Way Channel -> Reflect -> Collect on 8-Element ULA
         radSig  = radiator(txSig, tgtAng);
         propSig = channel(radSig, radarPos, tgtPos, radarVel, tgtVel);
         reflSig = targets(propSig);
-        colSig  = collector(reflSig, tgtAng); % [samplesPerPulse x numElements]
+        colSig  = collector(reflSig, tgtAng);
         
         % --- HOOK FOR JAMMER AIRCRAFT (TARGET 2) ---
-        % Later: inject barrage noise or DRFM false targets arriving from tgtAng(:,2)!
         jammerSig = complex(zeros(size(colSig)));
         
         rxCubeArray(:, m, :) = receiver(colSig + jammerSig);
     end
     
-    % --- Step B: Digital Beamforming Across Azimuth Grid ---
-    % Form Range-Azimuth power map to locate target bearings
+    % --- Step B: Tapered Digital Beamforming Across Azimuth Grid ---
     mfCoeff = getMatchedFilter(waveform);
-    numAz = length(azGrid);
-    raPower = zeros(samplesPerPulse, numAz);
+    mfCoeff = mfCoeff .* hamming(length(mfCoeff));
+    numAz   = length(azGrid);
     
-    % Beamform and matched-filter first pulse (or coherent sum) across azimuths
-    pulse0 = squeeze(rxCubeArray(:, 1, :)); % [samples x elements]
-    for a = 1:numAz
-        bfSig = beamformer(pulse0, [azGrid(a); 0]);
-        mfOut = filter(mfCoeff, 1, bfSig);
-        raPower(:, a) = abs(mfOut).^2;
-    end
+    pulse0 = squeeze(rxCubeArray(:, 1, :)) .* taperWin.';
     
-    % --- Step C: 2D CFAR Detection in Range-Azimuth Space ---
+    mfChannels = filter(mfCoeff, 1, pulse0);
+    delaySamp  = floor(length(mfCoeff) / 2);
+    mfChannels = [mfChannels(delaySamp+1:end, :); zeros(delaySamp, numElements)];
+    
+    % Apply steering weights (no extra conj so beamformer matches collector phase)
+    raPower = abs(mfChannels * steerMat).^2;
+    
+    % --- Step C: 2D CFAR + Connected-Blob Centroid Extractor ---
     guard = cfar2D.GuardBandSize;
     train = cfar2D.TrainingBandSize;
     mR = guard(1) + train(1);
     mA = guard(2) + train(2);
     
-    % Limit range search to 0.5 km .. maxRangeKm
     rangeAxis = (0:samplesPerPulse-1)' * (c / (2 * fs));
     minRIdx = max(mR + 1, find(rangeAxis >= 500, 1));
     maxRIdx = min(size(raPower, 1) - mR, find(rangeAxis <= maxRangeKm*1e3, 1, 'last'));
@@ -228,38 +213,55 @@ for cpi = 1:numCPIs
     [rIdx, aIdx] = meshgrid(minRIdx:maxRIdx, (mA+1):(numAz-mA));
     cutIdx = [rIdx(:)'; aIdx(:)'];
     
-    detMask  = cfar2D(raPower, cutIdx);
-    detCells = cutIdx(:, detMask);
+    detMask = cfar2D(raPower, cutIdx);
     
-    % Cluster local peaks & convert (Range, Azimuth) -> 2D Cartesian (X, Y)
+    detMap = false(size(raPower));
+    linCut = sub2ind(size(raPower), cutIdx(1, detMask), cutIdx(2, detMask));
+    detMap(linCut) = true;
+    
+    [rAll, aAll] = find(detMap);
+    visited = false(size(rAll));
     detections = {};
     detX = []; detY = [];
-    if ~isempty(detCells)
-        for d = 1:size(detCells, 2)
-            rr = detCells(1, d);
-            aa = detCells(2, d);
-            patch = raPower(rr-1:rr+1, aa-1:aa+1);
-            if raPower(rr, aa) == max(patch(:))
-                rMeas  = rangeAxis(rr);
-                azMeas = azGrid(aa); % Deg clockwise from North (+Y)
-                
-                % Convert radar polar (R, az) to Cartesian (X=East, Y=North)
-                xMeas = rMeas * sind(azMeas);
-                yMeas = rMeas * cosd(azMeas);
-                detX(end+1) = xMeas; %#ok<AGROW>
-                detY(end+1) = yMeas; %#ok<AGROW>
-                
-                % Measurement noise covariance in Cartesian coordinates
-                sigmaR  = 25;
-                sigmaAz = deg2rad(1.5);
-                R_cov = diag([(sigmaR*sind(azMeas))^2 + (rMeas*cosd(azMeas)*sigmaAz)^2 + 20^2, ...
-                              (sigmaR*cosd(azMeas))^2 + (rMeas*sind(azMeas)*sigmaAz)^2 + 20^2, ...
-                              50^2]);
-                
-                detections{end+1} = objectDetection(simTime, [xMeas; yMeas; 0], ...
-                    'MeasurementNoise', R_cov); %#ok<SAGROW>
-            end
+    
+    for idx = 1:numel(rAll)
+        if visited(idx), continue; end
+        cluster = idx;
+        visited(idx) = true;
+        ptr = 1;
+        while ptr <= numel(cluster)
+            cur = cluster(ptr);
+            neighbors = find(~visited & abs(rAll - rAll(cur)) <= 6 & abs(aAll - aAll(cur)) <= 15);
+            visited(neighbors) = true;
+            cluster = [cluster; neighbors]; %#ok<AGROW>
+            ptr = ptr + 1;
         end
+        
+        if numel(cluster) < 5 % <--- UPDATED: Filters out small random noise clusters
+            continue;
+        end
+        
+        cR = rAll(cluster);
+        cA = aAll(cluster);
+        w  = raPower(sub2ind(size(raPower), cR, cA));
+        w  = w / sum(w);
+        
+        rMeas  = sum(w .* rangeAxis(cR));
+        azMeas = sum(w .* azGrid(cA)');
+        
+        xMeas = rMeas * sind(azMeas);
+        yMeas = rMeas * cosd(azMeas);
+        detX(end+1) = xMeas; %#ok<AGROW>
+        detY(end+1) = yMeas; %#ok<AGROW>
+        
+        sigmaR  = 25;
+        sigmaAz = deg2rad(1.2);
+        R_cov = diag([(sigmaR*sind(azMeas))^2 + (rMeas*cosd(azMeas)*sigmaAz)^2 + 20^2, ...
+                      (sigmaR*cosd(azMeas))^2 + (rMeas*sind(azMeas)*sigmaAz)^2 + 20^2, ...
+                      50^2]);
+        
+        detections{end+1} = objectDetection(simTime, [xMeas; yMeas; 0], ...
+            'MeasurementNoise', R_cov); %#ok<SAGROW>
     end
     
     % --- Step D: Update 2D Multi-Target GNN Tracker ---
@@ -295,7 +297,6 @@ for cpi = 1:numCPIs
         tvy = arrayfun(@(t) t.State(4)/1e3, confirmedTracks);
         
         set(hTracks, 'XData', tx, 'YData', ty);
-        % 3-second velocity prediction leader lines
         set(hVelVec, 'XData', tx, 'YData', ty, 'UData', tvx*3, 'VData', tvy*3);
         
         for k = 1:numel(confirmedTracks)

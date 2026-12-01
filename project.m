@@ -51,6 +51,36 @@ channel = phased.FreeSpace( ...
     'OperatingFrequency', fc, ...
     'TwoWayPropagation', true);
 
+%% 2b. Static Transmitted Waveform Preview (Computed Once Before Simulation)
+refPulse = waveform();
+reset(waveform); % Reset internal waveform state before main loop
+
+numPulseSamples = round(pulseWidth * fs);
+pulseSlice      = refPulse(1:numPulseSamples);
+
+% Upsample by 16x for smooth, non-aliased plotting (does not affect main sim fs)
+osFactor   = 16;
+fsPlot     = fs * osFactor;
+pulseDense = resample(pulseSlice, osFactor, 1);
+tPulse_us  = (0:length(pulseDense)-1) / fsPlot * 1e6;
+
+figure('Name', 'Transmitted LFM Chirp Waveform (Static)', 'Position', [860 460 620 420]);
+
+% Top: Smooth time-domain In-Phase (I) chirp pulse
+subplot(2, 1, 1);
+plot(tPulse_us, real(pulseDense), 'b-', 'LineWidth', 1.1);
+grid on;
+xlabel('Time (\mus)');
+ylabel('Amplitude (V)');
+title(sprintf('Transmitted LFM Pulse (PW = %.0f \\mus, BW = %.1f MHz)', pulseWidth*1e6, sweepBW/1e6));
+xlim([0 pulseWidth*1e6]);
+
+% Bottom: Time-Frequency Spectrogram showing the linear upward chirp sweep
+subplot(2, 1, 2);
+spectrogram(pulseDense, 128, 120, 512, fsPlot, 'centered', 'yaxis');
+ylim([-sweepBW/1e6, sweepBW/1e6]); % Zoom cleanly onto the +/- 4 MHz chirp sweep
+title('Chirp Time-Frequency Sweep');
+
 %% 3. Ground Radar & Two Air Targets (Target 2 = Future Jammer Aircraft)
 radarPlat = phased.Platform('InitialPosition', [0; 0; 0], 'Velocity', [0; 0; 0]);
 

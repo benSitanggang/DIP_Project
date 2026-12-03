@@ -1,4 +1,4 @@
-%% Ground-Based Phased Array Radar Tracking 2 Air Targets (Baseline - No Jamming)
+%% Ground-Based AESA Phased Array Radar Tracking 2 Air Targets (Baseline - No Jamming)
 % Uses Phased Array System Toolbox & Sensor Fusion and Tracking Toolbox
 clear; clc; close all;
 
@@ -10,16 +10,21 @@ fs          = 10e6;             % 10 MHz sampling rate (15 m range resolution)
 prf         = 10e3;             % 10 kHz PRF (15 km unambiguous range)
 pulseWidth  = 10e-6;            % 10 us pulse width
 sweepBW     = 8e6;              % 8 MHz LFM chirp bandwidth
-numPulses   = 16;               % 16 pulses per CPI
-cpiTime     = numPulses / prf;  % 1.6 ms per CPI
-numCPIs     = 100;               % Total radar scans
-scanPeriod  = 0.25;             % 0.25 s per scan (15 s total scenario)
-azGrid      = -60:1:60;         % 1-deg azimuth search grid (-60 to +60 deg from North)
+numPulses   = 8;                % 8 pulses per coherent dwell (+9 dB Doppler gain)
+cpiTime     = numPulses / prf;  % 0.8 ms per CPI
+dwellPeriod = 0.025;            % 25 ms per beam dwell (0.60 s per 24-beam sweep)
 
-%% 2. Phased Array, Tx/Rx Hardware & Propagation Channel
+% Smooth back-and-forth AESA electronic scan (-60 to +60 deg and back)
+scanPass1    = -60:5:60;        % 25 beams (left-to-right)
+scanPass2    = 55:-5:-55;       % 23 beams (right-to-left, no double-dwell at ends)
+scanSchedule = [scanPass1, scanPass2];
+numSched     = length(scanSchedule);
+beamsPerPass = 24;              % Update tracker at the end of every 24-beam sweep (0.60 s)
+
+%% 2. AESA Phased Array, Tx/Rx Hardware & Propagation Channel
 % 8-element Uniform Linear Array (ULA) along East-West ('y'), facing North ('+x')
 numElements = 8;
-rxArray = phased.ULA( ...
+aesaArray = phased.ULA( ...
     'NumElements', numElements, ...
     'ElementSpacing', lambda / 2, ...
     'ArrayAxis', 'y', ...
@@ -34,11 +39,17 @@ waveform = phased.LinearFMWaveform( ...
     'OutputFormat', 'Pulses', ...
     'NumPulses', 1);
 
-transmitter = phased.Transmitter('PeakPower', 25e3, 'Gain', 32); % <--- UPDATED: Prevents sidelobe saturation
+% Calibrated power/gain (~25 dB post-integration SNR: 100% Pd, sidelobes below noise)
+transmitter = phased.Transmitter('PeakPower', 10e3, 'Gain', 12);
 
-txElement = phased.IsotropicAntennaElement('FrequencyRange', [2e9 4e9], 'BackBaffled', true);
-radiator  = phased.Radiator('Sensor', txElement, 'OperatingFrequency', fc);
-collector = phased.Collector('Sensor', rxArray, 'OperatingFrequency', fc);
+radiator = phased.Radiator( ...
+    'Sensor', aesaArray, ...
+    'OperatingFrequency', fc, ...
+    'WeightsInputPort', true);
+
+collector = phased.Collector( ...
+    'Sensor', aesaArray, ...
+    'OperatingFrequency', fc);
 
 receiver = phased.ReceiverPreamp( ...
     'Gain', 30, ...
@@ -94,35 +105,56 @@ targets = phased.RadarTarget( ...
     'MeanRCS', [12, 18], ...
     'OperatingFrequency', fc);
 
-%% 4. Tapered Steering Vector, 2D CFAR & 2D GNN Tracker
-taperWin = hamming(numElements); % Suppresses ULA azimuth sidelobes to -42 dB
+%% 4. Precompute Two-Way Tapered Steering Tables, Matched Filter, CFAR & Tracker
+taperWin  = hamming(numElements); % -84 dB two-way sidelobes with all 8 elements active
+taperNorm = taperWin / norm(taperWin);
 
-% Use phased.SteeringVector directly from rxArray with matching sign
-steerVecObj = phased.SteeringVector('SensorArray', rxArray);
-localAzGrid = -azGrid; % Clockwise from North (+Y) = -localAz around +Z
-steerMat = steerVecObj(fc, [localAzGrid; zeros(size(localAzGrid))]) / sqrt(numElements);
+steerVecObj = phased.SteeringVector('SensorArray', aesaArray);
 
-cfar2D = phased.CFARDetector2D( ...
-    'GuardBandSize', [4 10], ...
-    'TrainingBandSize', [8 12], ...
-    'ProbabilityFalseAlarm', 1e-9); % <--- UPDATED: Tighter CFAR threshold eliminates noise spikes
+% Precompute matched Tx & Rx steering weights (both use conj(sv) so Tx & Rx align)
+txWeightsTable = complex(zeros(numElements, numSched));
+rxWeightsTable = complex(zeros(numElements, numSched));
+for idx = 1:numSched
+    sv = steerVecObj(fc, [-scanSchedule(idx); 0]);
+    txWeightsTable(:, idx) = conj(sv) .* taperNorm;
+    rxWeightsTable(:, idx) = conj(sv) .* taperNorm;
+end
+
+% Kaiser-weighted matched filter suppresses range sidelobes to -60 dB
+mfCoeff   = getMatchedFilter(waveform);
+mfCoeff   = mfCoeff .* kaiser(length(mfCoeff), 6);
+delaySamp = floor(length(mfCoeff) / 2);
+
+samplesPerPulse = round(fs / prf);
+rangeAxis       = (0:samplesPerPulse-1)' * (c / (2 * fs));
+
+% Wider guard band (+/-120 m) prevents range sidelobes from triggering extra hits
+cfar1D = phased.CFARDetector( ...
+    'NumGuardCells', 16, ...
+    'NumTrainingCells', 24, ...
+    'ProbabilityFalseAlarm', 1e-10);
+
+maxRangeKm = 12;
+halfWin    = cfar1D.NumGuardCells/2 + cfar1D.NumTrainingCells/2;
+minRIdx    = max(halfWin + 1, find(rangeAxis >= 500, 1));
+maxRIdx    = min(samplesPerPulse - halfWin, find(rangeAxis <= maxRangeKm*1e3, 1, 'last'));
+cutIdx     = (minRIdx:maxRIdx)';
 
 tracker = trackerGNN( ...
     'FilterInitializationFcn', @initcvekf, ...
-    'AssignmentThreshold', 80, ...
-    'ConfirmationThreshold', [2 3], ...
-    'DeletionThreshold', [3 3]); % <--- UPDATED: Drops coasting ghost tracks faster
+    'AssignmentThreshold', 200, ...
+    'ConfirmationThreshold', [3 4], ...
+    'DeletionThreshold', [2 2]);
 
 %% 5. Initialize Ground Radar PPI Display
-maxRangeKm = 12;
-figPPI = figure('Name', 'Ground Air-Defense Radar PPI', 'Color', 'k', 'Position', [80 80 760 760]);
+figPPI = figure('Name', 'Ground Air-Defense AESA Radar PPI', 'Color', 'k', 'Position', [80 80 760 760]);
 ax = axes('Parent', figPPI, 'Color', 'k', 'XColor', [0 0.85 0], 'YColor', [0 0.85 0]);
 hold(ax, 'on'); axis(ax, 'equal');
 xlim(ax, [-maxRangeKm maxRangeKm]);
 ylim(ax, [-1 maxRangeKm]);
 xlabel(ax, 'East / Cross-Range (km)', 'Color', [0 0.9 0]);
 ylabel(ax, 'North / Down-Range (km)', 'Color', [0 0.9 0]);
-hTitle = title(ax, 'GROUND SURVEILLANCE RADAR  |  CLEAN (NO JAMMING)', ...
+hTitle = title(ax, 'GROUND AESA SURVEILLANCE RADAR  |  CLEAN (NO JAMMING)', ...
     'Color', [0 1 0], 'FontName', 'FixedWidth', 'FontSize', 11);
 
 thetaArc = linspace(0, pi, 200);
@@ -138,30 +170,48 @@ for azDeg = -60:30:60
 end
 plot(ax, 0, 0, '^', 'MarkerSize', 10, 'MarkerFaceColor', [0 1 0], 'MarkerEdgeColor', 'w');
 
-hSweep   = plot(ax, [0 0], [0 maxRangeKm], '-', 'Color', [0.2 1 0.2], 'LineWidth', 2);
-hTrail   = plot(ax, nan, nan, '.', 'Color', [0 0.55 0.2], 'MarkerSize', 6);
-hBlips   = plot(ax, nan, nan, 's', 'MarkerSize', 7, 'MarkerEdgeColor', [0 1 0], 'MarkerFaceColor', [0 0.4 0]);
-hTracks  = plot(ax, nan, nan, 'o', 'MarkerSize', 13, 'LineWidth', 2, 'Color', [0 1 1]);
-hVelVec  = quiver(ax, nan, nan, nan, nan, 0, 'Color', [0 1 1], 'LineWidth', 1.5, 'MaxHeadSize', 0.5);
-hJamLine = plot(ax, nan, nan, '--', 'Color', [1 0.25 0.25], 'LineWidth', 1.8);
-hLabels  = gobjects(0);
+hBeamCone = patch(ax, nan, nan, [0 1 0], 'FaceAlpha', 0.14, 'EdgeColor', 'none');
+hSweep    = plot(ax, [0 0], [0 maxRangeKm], '-', 'Color', [0.2 1 0.2], 'LineWidth', 2);
+hTrail    = plot(ax, nan, nan, '.', 'Color', [0 0.65 0.3], 'MarkerSize', 7);
+hTrueTgts = plot(ax, nan, nan, 'd', 'MarkerSize', 8, 'LineWidth', 1.4, ...
+    'MarkerEdgeColor', [1 0.85 0], 'MarkerFaceColor', [0.45 0.35 0]);
+hBlips    = plot(ax, nan, nan, 's', 'MarkerSize', 7, 'MarkerEdgeColor', [0 1 0], 'MarkerFaceColor', [0 0.4 0]);
+hTracks   = plot(ax, nan, nan, 'o', 'MarkerSize', 13, 'LineWidth', 2, 'Color', [0 1 1]);
+hVelVec   = quiver(ax, nan, nan, nan, nan, 0, 'Color', [0 1 1], 'LineWidth', 1.5, 'MaxHeadSize', 0.5);
+hJamLine  = plot(ax, nan, nan, '--', 'Color', [1 0.25 0.25], 'LineWidth', 1.8);
+hLabels   = gobjects(0);
+
+legend(ax, [hTracks, hTrueTgts, hBlips, hSweep], ...
+    {'Confirmed Radar Track', 'True Aircraft Position', 'Raw CFAR Detection', 'Active AESA Beam'}, ...
+    'Location', 'northwest', 'TextColor', [0.85 1 0.85], ...
+    'Color', [0.05 0.08 0.05], 'EdgeColor', [0 0.5 0], 'FontSize', 8);
 
 trailX = []; trailY = [];
+sweepDetBuffer  = [];
+confirmedTracks = objectTrack.empty;
+tgtPos = targetPlats.InitialPosition;
 
-%% 6. Main Simulation Loop Across CPIs
-samplesPerPulse = round(fs / prf);
+%% 6. Main Simulation Loop Across AESA Beam Dwells (Runs Until Window Closed)
 rxCubeArray = complex(zeros(samplesPerPulse, numPulses, numElements));
-simTime = 0;
+simTime  = 0;
+dwellIdx = 0;
 
-for cpi = 1:numCPIs
-    if cpi > 1
-        dtScan = scanPeriod - cpiTime;
-        radarPlat(dtScan);
-        targetPlats(dtScan);
-        simTime = simTime + dtScan;
+while ishandle(figPPI)
+    dwellIdx = dwellIdx + 1;
+    
+    schedPos  = mod(dwellIdx - 1, numSched) + 1;
+    scanAzDeg = scanSchedule(schedPos);
+    txWeights = txWeightsTable(:, schedPos);
+    rxWeights = rxWeightsTable(:, schedPos);
+    
+    if dwellIdx > 1
+        dtDwell = dwellPeriod - cpiTime;
+        radarPlat(dtDwell);
+        targetPlats(dtDwell);
+        simTime = simTime + dtDwell;
     end
     
-    % --- Step A: Collect Multi-Channel Pulse Cube Across 8-Element Array ---
+    % --- Step A: Transmit Steered AESA Beam & Collect Coherent Pulse Cube ---
     for m = 1:numPulses
         txPulse = waveform();
         txSig   = transmitter(txPulse);
@@ -175,7 +225,7 @@ for cpi = 1:numCPIs
         localPos = [relPos(2, :); -relPos(1, :); relPos(3, :)];
         [~, tgtAng] = rangeangle(localPos, [0; 0; 0]);
         
-        radSig  = radiator(txSig, tgtAng);
+        radSig  = radiator(txSig, tgtAng, txWeights);
         propSig = channel(radSig, radarPos, tgtPos, radarVel, tgtVel);
         reflSig = targets(propSig);
         colSig  = collector(reflSig, tgtAng);
@@ -186,131 +236,126 @@ for cpi = 1:numCPIs
         rxCubeArray(:, m, :) = receiver(colSig + jammerSig);
     end
     
-    % --- Step B: Tapered Digital Beamforming Across Azimuth Grid ---
-    mfCoeff = getMatchedFilter(waveform);
-    mfCoeff = mfCoeff .* hamming(length(mfCoeff));
-    numAz   = length(azGrid);
+    % --- Step B: Coherent Receive Beamforming, Matched Filter & Doppler FFT ---
+    beamPulses = reshape(rxCubeArray, samplesPerPulse * numPulses, numElements) * rxWeights;
+    beamPulses = reshape(beamPulses, samplesPerPulse, numPulses);
     
-    pulse0 = squeeze(rxCubeArray(:, 1, :)) .* taperWin.';
+    mfOut = filter(mfCoeff, 1, beamPulses, [], 1);
+    mfOut = [mfOut(delaySamp+1:end, :); zeros(delaySamp, numPulses)];
     
-    mfChannels = filter(mfCoeff, 1, pulse0);
-    delaySamp  = floor(length(mfCoeff) / 2);
-    mfChannels = [mfChannels(delaySamp+1:end, :); zeros(delaySamp, numElements)];
+    % 16-point coherent Doppler FFT across the 8 pulses
+    rangePower = max(abs(fft(mfOut, 16, 2)).^2, [], 2);
     
-    % Apply steering weights (no extra conj so beamformer matches collector phase)
-    raPower = abs(mfChannels * steerMat).^2;
+    % --- Step C: 1D Range CFAR Detection Along Active Beam ---
+    detMask = cfar1D(rangePower, cutIdx);
+    detBins = cutIdx(detMask);
     
-    % --- Step C: 2D CFAR + Connected-Blob Centroid Extractor ---
-    guard = cfar2D.GuardBandSize;
-    train = cfar2D.TrainingBandSize;
-    mR = guard(1) + train(1);
-    mA = guard(2) + train(2);
-    
-    rangeAxis = (0:samplesPerPulse-1)' * (c / (2 * fs));
-    minRIdx = max(mR + 1, find(rangeAxis >= 500, 1));
-    maxRIdx = min(size(raPower, 1) - mR, find(rangeAxis <= maxRangeKm*1e3, 1, 'last'));
-    
-    [rIdx, aIdx] = meshgrid(minRIdx:maxRIdx, (mA+1):(numAz-mA));
-    cutIdx = [rIdx(:)'; aIdx(:)'];
-    
-    detMask = cfar2D(raPower, cutIdx);
-    
-    detMap = false(size(raPower));
-    linCut = sub2ind(size(raPower), cutIdx(1, detMask), cutIdx(2, detMask));
-    detMap(linCut) = true;
-    
-    [rAll, aAll] = find(detMap);
-    visited = false(size(rAll));
-    detections = {};
-    detX = []; detY = [];
-    
-    for idx = 1:numel(rAll)
-        if visited(idx), continue; end
-        cluster = idx;
-        visited(idx) = true;
-        ptr = 1;
-        while ptr <= numel(cluster)
-            cur = cluster(ptr);
-            neighbors = find(~visited & abs(rAll - rAll(cur)) <= 6 & abs(aAll - aAll(cur)) <= 15);
-            visited(neighbors) = true;
-            cluster = [cluster; neighbors]; %#ok<AGROW>
-            ptr = ptr + 1;
+    dwellDetX = []; dwellDetY = [];
+    if ~isempty(detBins)
+        breaks = [1; find(diff(detBins) > 6) + 1; numel(detBins) + 1];
+        for b = 1:(numel(breaks) - 1)
+            segBins = detBins(breaks(b):(breaks(b+1) - 1));
+            wRaw    = rangePower(segBins);
+            peakPow = max(wRaw);
+            rMeas   = sum((wRaw / sum(wRaw)) .* rangeAxis(segBins));
+            
+            dwellDetX(end+1) = rMeas * sind(scanAzDeg); %#ok<AGROW>
+            dwellDetY(end+1) = rMeas * cosd(scanAzDeg); %#ok<AGROW>
+            sweepDetBuffer(end+1, :) = [rMeas, scanAzDeg, peakPow]; %#ok<AGROW>
         end
-        
-        if numel(cluster) < 5 % <--- UPDATED: Filters out small random noise clusters
-            continue;
-        end
-        
-        cR = rAll(cluster);
-        cA = aAll(cluster);
-        w  = raPower(sub2ind(size(raPower), cR, cA));
-        w  = w / sum(w);
-        
-        rMeas  = sum(w .* rangeAxis(cR));
-        azMeas = sum(w .* azGrid(cA)');
-        
-        xMeas = rMeas * sind(azMeas);
-        yMeas = rMeas * cosd(azMeas);
-        detX(end+1) = xMeas; %#ok<AGROW>
-        detY(end+1) = yMeas; %#ok<AGROW>
-        
-        sigmaR  = 25;
-        sigmaAz = deg2rad(1.2);
-        R_cov = diag([(sigmaR*sind(azMeas))^2 + (rMeas*cosd(azMeas)*sigmaAz)^2 + 20^2, ...
-                      (sigmaR*cosd(azMeas))^2 + (rMeas*sind(azMeas)*sigmaAz)^2 + 20^2, ...
-                      50^2]);
-        
-        detections{end+1} = objectDetection(simTime, [xMeas; yMeas; 0], ...
-            'MeasurementNoise', R_cov); %#ok<SAGROW>
     end
     
-    % --- Step D: Update 2D Multi-Target GNN Tracker ---
-    if isLocked(tracker) || ~isempty(detections)
-        confirmedTracks = tracker(detections, simTime);
-    else
-        confirmedTracks = objectTrack.empty;
+    % --- Step D: Peak-Sorted Cluster Merging & GNN Tracker Update ---
+    if mod(dwellIdx, beamsPerPass) == 0
+        detections = {};
+        if ~isempty(sweepDetBuffer)
+            % Sort strongest peak first so true boresight hits anchor each cluster
+            [~, sortIdx] = sort(sweepDetBuffer(:, 3), 'descend');
+            bufSorted = sweepDetBuffer(sortIdx, :);
+            
+            used = false(size(bufSorted, 1), 1);
+            for k = 1:size(bufSorted, 1)
+                if used(k), continue; end
+                grp = find(~used & ...
+                    abs(bufSorted(:, 1) - bufSorted(k, 1)) <= 600 & ...
+                    abs(bufSorted(:, 2) - bufSorted(k, 2)) <= 25);
+                used(grp) = true;
+                
+                wk     = bufSorted(grp, 3);
+                wk     = wk / sum(wk);
+                rCent  = sum(wk .* bufSorted(grp, 1));
+                azCent = sum(wk .* bufSorted(grp, 2));
+                
+                xMeas = rCent * sind(azCent);
+                yMeas = rCent * cosd(azCent);
+                
+                sigmaR  = 25;
+                sigmaAz = deg2rad(1.5);
+                R_cov = diag([(sigmaR*sind(azCent))^2 + (rCent*cosd(azCent)*sigmaAz)^2 + 20^2, ...
+                              (sigmaR*cosd(azCent))^2 + (rCent*sind(azCent)*sigmaAz)^2 + 20^2, ...
+                              50^2]);
+                
+                detections{end+1} = objectDetection(simTime, [xMeas; yMeas; 0], ...
+                    'MeasurementNoise', R_cov); %#ok<SAGROW>
+            end
+        end
+        sweepDetBuffer = [];
+        
+        if isLocked(tracker) || ~isempty(detections)
+            confirmedTracks = tracker(detections, simTime);
+        else
+            confirmedTracks = objectTrack.empty;
+        end
+        
+        % Update track graphics & labels once per pass
+        if ~ishandle(figPPI), break; end
+        delete(hLabels);
+        hLabels = gobjects(0);
+        if ~isempty(confirmedTracks)
+            tx  = arrayfun(@(t) t.State(1)/1e3, confirmedTracks(:).');
+            tvx = arrayfun(@(t) t.State(2)/1e3, confirmedTracks(:).');
+            ty  = arrayfun(@(t) t.State(3)/1e3, confirmedTracks(:).');
+            tvy = arrayfun(@(t) t.State(4)/1e3, confirmedTracks(:).');
+            
+            set(hTracks, 'XData', tx, 'YData', ty);
+            set(hVelVec, 'XData', tx, 'YData', ty, 'UData', tvx*4, 'VData', tvy*4);
+            
+            trailX = [trailX, tx]; %#ok<AGROW>
+            trailY = [trailY, ty]; %#ok<AGROW>
+            if numel(trailX) > 120
+                trailX(1:end-120) = [];
+                trailY(1:end-120) = [];
+            end
+            set(hTrail, 'XData', trailX, 'YData', trailY);
+            
+            for k = 1:numel(confirmedTracks)
+                spd = hypot(confirmedTracks(k).State(2), confirmedTracks(k).State(4));
+                hLabels(k) = text(ax, tx(k) + 0.25, ty(k) + 0.25, ...
+                    sprintf('TRK %d (%.0f m/s)', confirmedTracks(k).TrackID, spd), ...
+                    'Color', [0 1 1], 'FontSize', 8, 'FontName', 'FixedWidth');
+            end
+        else
+            set(hTracks, 'XData', nan, 'YData', nan);
+            set(hVelVec, 'XData', nan, 'YData', nan, 'UData', nan, 'VData', nan);
+        end
     end
     
-    % --- Step E: Update Live Ground Radar PPI Display ---
-    sweepAngle = deg2rad(90 - 60*sin(2*pi*cpi/24));
-    set(hSweep, 'XData', [0 maxRangeKm*cos(sweepAngle)], 'YData', [0 maxRangeKm*sin(sweepAngle)]);
+    % --- Step E: Update Active Beam Cone, True Targets & Live Blips ---
+    if ~ishandle(figPPI), break; end
     
-    if ~isempty(detX)
-        set(hBlips, 'XData', detX/1e3, 'YData', detY/1e3);
-        trailX = [trailX, detX/1e3]; %#ok<AGROW>
-        trailY = [trailY, detY/1e3]; %#ok<AGROW>
-        if numel(trailX) > 80
-            trailX(1:end-80) = [];
-            trailY(1:end-80) = [];
-        end
-        set(hTrail, 'XData', trailX, 'YData', trailY);
+    beamMath = deg2rad(90 - scanAzDeg);
+    coneMath = deg2rad(90 - linspace(scanAzDeg - 6.5, scanAzDeg + 6.5, 16));
+    set(hBeamCone, 'XData', [0, maxRangeKm*cos(coneMath), 0], 'YData', [0, maxRangeKm*sin(coneMath), 0]);
+    set(hSweep, 'XData', [0 maxRangeKm*cos(beamMath)], 'YData', [0 maxRangeKm*sin(beamMath)]);
+    set(hTrueTgts, 'XData', tgtPos(1, :)/1e3, 'YData', tgtPos(2, :)/1e3);
+    
+    if ~isempty(dwellDetX)
+        set(hBlips, 'XData', dwellDetX/1e3, 'YData', dwellDetY/1e3);
     else
         set(hBlips, 'XData', nan, 'YData', nan);
     end
     
-    delete(hLabels);
-    hLabels = gobjects(0);
-    if ~isempty(confirmedTracks)
-        tx  = arrayfun(@(t) t.State(1)/1e3, confirmedTracks);
-        tvx = arrayfun(@(t) t.State(2)/1e3, confirmedTracks);
-        ty  = arrayfun(@(t) t.State(3)/1e3, confirmedTracks);
-        tvy = arrayfun(@(t) t.State(4)/1e3, confirmedTracks);
-        
-        set(hTracks, 'XData', tx, 'YData', ty);
-        set(hVelVec, 'XData', tx, 'YData', ty, 'UData', tvx*3, 'VData', tvy*3);
-        
-        for k = 1:numel(confirmedTracks)
-            spd = hypot(confirmedTracks(k).State(2), confirmedTracks(k).State(4));
-            hLabels(k) = text(ax, tx(k) + 0.25, ty(k) + 0.25, ...
-                sprintf('TRK %d (%.0f m/s)', confirmedTracks(k).TrackID, spd), ...
-                'Color', [0 1 1], 'FontSize', 8, 'FontName', 'FixedWidth');
-        end
-    else
-        set(hTracks, 'XData', nan, 'YData', nan);
-        set(hVelVec, 'XData', nan, 'YData', nan, 'UData', nan, 'VData', nan);
-    end
-    
-    set(hTitle, 'String', sprintf('GROUND SURVEILLANCE RADAR  |  t = %.2f s  |  ACTIVE TRACKS: %d', ...
-        simTime, numel(confirmedTracks)));
+    set(hTitle, 'String', sprintf('GROUND AESA RADAR  |  BEAM: %+3d°  |  t = %.2f s  |  ACTIVE TRACKS: %d', ...
+        scanAzDeg, simTime, numel(confirmedTracks)));
     drawnow limitrate;
 end

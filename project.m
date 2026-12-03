@@ -12,7 +12,7 @@ pulseWidth  = 10e-6;            % 10 us pulse width
 sweepBW     = 8e6;              % 8 MHz LFM chirp bandwidth
 numPulses   = 16;               % 16 pulses per CPI
 cpiTime     = numPulses / prf;  % 1.6 ms per CPI
-numCPIs     = 60;               % Total radar scans
+numCPIs     = 100;               % Total radar scans
 scanPeriod  = 0.25;             % 0.25 s per scan (15 s total scenario)
 azGrid      = -60:1:60;         % 1-deg azimuth search grid (-60 to +60 deg from North)
 
@@ -23,7 +23,7 @@ rxArray = phased.ULA( ...
     'NumElements', numElements, ...
     'ElementSpacing', lambda / 2, ...
     'ArrayAxis', 'y', ...
-    'Element', phased.IsotropicAntennaElement('FrequencyRange', [2e9 4e9]));
+    'Element', phased.IsotropicAntennaElement('FrequencyRange', [2e9 4e9], 'BackBaffled', true));
 
 waveform = phased.LinearFMWaveform( ...
     'SampleRate', fs, ...
@@ -36,7 +36,7 @@ waveform = phased.LinearFMWaveform( ...
 
 transmitter = phased.Transmitter('PeakPower', 25e3, 'Gain', 32); % <--- UPDATED: Prevents sidelobe saturation
 
-txElement = phased.IsotropicAntennaElement('FrequencyRange', [2e9 4e9]);
+txElement = phased.IsotropicAntennaElement('FrequencyRange', [2e9 4e9], 'BackBaffled', true);
 radiator  = phased.Radiator('Sensor', txElement, 'OperatingFrequency', fc);
 collector = phased.Collector('Sensor', rxArray, 'OperatingFrequency', fc);
 

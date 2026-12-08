@@ -1,5 +1,6 @@
 %% AESA Radar Simulation - DRFM Deception, Noise Jamming & Waveform Diversity ECCM
 clear; clc; close all;
+rng(42); % Lock random seed so identical configurations produce identical runs
 
 %% 1. Scenario & Two Air Targets (NED: X = North, Y = East, Z = Down) [ORIGINAL]
 dwellRate = 40; % 40 Hz (25 ms per dwell) [ORIGINAL]
@@ -17,23 +18,24 @@ tgt2.Trajectory = waypointTrajectory([7200 2800 -2500; 4200 -2200 -2500], [0 40]
 %% 2. Electronic Warfare (EW) & ECCM Configuration
 % --- [ORIGINAL] EW Parameters ---
 % Options: "None" | "RGPO" | "FalseTargets" | "NoiseJamming" [ORIGINAL]
-ewMode = "None"; % Set to desired mode ("None", "RGPO", "FalseTargets", "NoiseJamming") [ORIGINAL]
+ewMode = "RGPO"; % Set to desired mode ("None", "RGPO", "FalseTargets", "NoiseJamming")
 
 % Noise Jamming Parameters (Target 2 = Self-Screening / Escort Jammer) [ORIGINAL]
 selfBurnThroughRange = 5700; % m: range where Target 2 burns through its own noise [ORIGINAL]
 beamwidthAz          = 6;    % deg: matches radar azimuth FieldOfView(1) [ORIGINAL]
 sidelobeFloor        = 10^(-25/10); % -25 dB AESA sidelobe level [ORIGINAL]
 
-% ---    Waveform Diversity Parameters ---
+% --- Waveform Diversity ECCM Parameters ---
 eccmEnabled      = true;   % Toggle waveform diversity ECCM on/off
-numWaveforms     = 8;       %Size of orthogonal waveform library
+numWaveforms     = 8;      % Size of orthogonal waveform library
 crossCorrGain_dB = 25;     % Matched-filter rejection for mismatched waveforms (dB)
-chirpCouplingSec = 0.08;   % Range-Doppler coupling constant (s) for up/down LFM chirps
-chirpGateThresh  = 35;     % Max allowed range jump across alternating chirps (m)
-isSpotJammer     = false;  % false = Barrage Noise (ECCM ineffective); true = Spot Noise
+chirpCouplingSec = 0.25;   % Range-Doppler coupling constant (s) for up/down LFM chirps
+chirpGateThresh  = 25;     % Max velocity-compensated range jump on chirp flip (m)
+isSpotJammer     = true;  % false = Barrage Noise (ECCM ineffective); true = Spot Noise
 
-dwellCount       = 0;            % Tracks current dwell index for waveform hopping
-prevTargetObs    = zeros(0, 5);  % History buffer: [simTime, range, az, chirpSign, usedFlag]
+dwellCount       = 0;             % Tracks current dwell index for waveform hopping
+tgt2Chirp        = 1;             % Tracks per-target AESA chirp alternation on Target 2
+prevTargetObs    = zeros(0, 6);   % Rolling history: [simTime, range, az, chirpSign, rangeRate, hasVel]
 
 %% 3. Built-In Electronically Scanned AESA Radar & GNN Tracker [ORIGINAL]
 radar = radarDataGenerator(1, ... % [ORIGINAL]
@@ -79,11 +81,11 @@ while advance(scene) && isvalid(tp.Parent) % [ORIGINAL]
     % Generate 3D radar detections (real targets + false alarms) [ORIGINAL]
     dets = radar(targets, simTime); % [ORIGINAL]
 
-    % ---    Select Active Dwell Waveform & Chirp Polarity ---
-    dwellCount = dwellCount + 1;                              
-    activeWfID = mod(dwellCount - 1, numWaveforms) + 1;        %Hop orthogonal waveform ID
-    chirpSign  = (-1)^dwellCount;                              %Alternate +1 (up) / -1 (down) chirp
-    detMeta    = repmat([activeWfID, 12.0, 0.0], numel(dets), 1);   %[wfID, snrMargin_dB, chirpBias_m]
+    % --- Select Active Dwell Waveform & Chirp Polarity ---
+    dwellCount = dwellCount + 1;
+    activeWfID = mod(dwellCount - 1, numWaveforms) + 1; % Hop orthogonal waveform ID
+    chirpSign  = (-1)^dwellCount;                       % Alternate +1 (up) / -1 (down) chirp
+    detMeta    = repmat([activeWfID, 12.0, 0.0, chirpSign], numel(dets), 1); % [wfID, snrMargin_dB, chirpBias_m, chirpSign]
 
     % =====================================================================
     % [EW MODULE] - Jamming / Deception on Target 2 (Starts at t = 6 s)
@@ -114,7 +116,9 @@ while advance(scene) && isvalid(tp.Parent) % [ORIGINAL]
                 rgpoPhase = "HOOK"; % [ORIGINAL]
                 pullDist  = 0; % [ORIGINAL]
                 if idxTgt2 > 0 % [ORIGINAL]
-                    lastEwViz = jamPos.'; % [ORIGINAL]
+                    tgt2Chirp           = -tgt2Chirp; % Alternate chirp on each Target 2 revisit
+                    detMeta(idxTgt2, 4) = tgt2Chirp;
+                    lastEwViz           = jamPos.'; % [ORIGINAL]
                 end
 
             elseif cycleTime < 14 % [ORIGINAL]
@@ -122,21 +126,31 @@ while advance(scene) && isvalid(tp.Parent) % [ORIGINAL]
                 rgpoPhase = "WALK-OFF"; % [ORIGINAL]
                 dt        = cycleTime - 2; % [ORIGINAL]
                 pullDist  = 8 * dt^2; % [ORIGINAL]
-                pullRate  = 16 * dt;   Instantaneous walk-off velocity (m/s)
+                pullRate  = 16 * dt;  % Instantaneous walk-off velocity (m/s)
 
                 if idxTgt2 > 0 % [ORIGINAL]
-                    uLos = jamPos / norm(jamPos); % [ORIGINAL]
+                    tgt2Chirp = -tgt2Chirp; % AESA scheduler alternates chirp on each revisit
+                    uLos      = jamPos / norm(jamPos); % [ORIGINAL]
 
-                     % Uncompensated delay repeater induces opposite range-Doppler
+                    % Uncompensated delay repeater induces opposite range-Doppler
                     % coupling bias on up-chirps (+1) vs. down-chirps (-1)
-                    chirpBias = eccmEnabled * (chirpSign * chirpCouplingSec * pullRate);  
+                    chirpBias = eccmEnabled * (tgt2Chirp * chirpCouplingSec * pullRate);
 
                     spoofPos             = jamPos + (pullDist + chirpBias) * uLos; % [MODIFIED FOR ECCM]
                     spoofDet             = dets{idxTgt2}; % [ORIGINAL]
                     spoofDet.Measurement = spoofPos; % [ORIGINAL]
-                    dets{idxTgt2}        = spoofDet; % High-power repeater captures range gate [ORIGINAL]
-                    detMeta(idxTgt2, :)  = [activeWfID, 15.0, chirpBias];  
-                    lastEwViz            = spoofPos.'; % [ORIGINAL]
+
+                    if eccmEnabled
+                        % Leading-edge / multi-bin receiver retains skin echo alongside repeater
+                        detMeta(idxTgt2, 4) = tgt2Chirp;
+                        dets{end+1}         = spoofDet; %#ok<SAGROW>
+                        detMeta(end+1, :)   = [activeWfID, 15.0, chirpBias, tgt2Chirp]; %#ok<SAGROW>
+                    else
+                        % Without ECCM, higher-power repeater captures the single range gate
+                        dets{idxTgt2}       = spoofDet; % [ORIGINAL]
+                        detMeta(idxTgt2, :) = [activeWfID, 15.0, chirpBias, tgt2Chirp];
+                    end
+                    lastEwViz = spoofPos.'; % [ORIGINAL]
                 end
 
             else % [ORIGINAL]
@@ -160,17 +174,17 @@ while advance(scene) && isvalid(tp.Parent) % [ORIGINAL]
                     dets{end+1}          = spoofDet; %#ok<SAGROW> [ORIGINAL]
                     lastEwViz(g, :)      = spoofPos.'; % [ORIGINAL]
 
-                      Ghosts closer in range than Target 2 must replay a prior
+                    % Ghosts closer in range than Target 2 must replay a prior
                     % dwell's waveform -> mismatched wfID when waveform diversity is active
-                    isPrePulseReplay = norm(spoofPos) < jamRange;  
-                    if eccmEnabled && isPrePulseReplay  
-                        replayWfID = mod(activeWfID - 2, numWaveforms) + 1;  
-                        snrMargin  = 14.0 - crossCorrGain_dB;  % Fails CFAR threshold
-                    else  
-                        replayWfID = activeWfID;  
-                        snrMargin  = 14.0;        
+                    isPrePulseReplay = norm(spoofPos) < jamRange;
+                    if eccmEnabled && isPrePulseReplay
+                        replayWfID = mod(activeWfID - 2, numWaveforms) + 1;
+                        snrMargin  = 14.0 - crossCorrGain_dB; % Fails CFAR threshold
+                    else
+                        replayWfID = activeWfID;
+                        snrMargin  = 14.0;
                     end
-                    detMeta(end+1, :) = [replayWfID, snrMargin, 0.0]; %#ok<SAGROW>   
+                    detMeta(end+1, :) = [replayWfID, snrMargin, 0.0, chirpSign]; %#ok<SAGROW>
                 end
             end
 
@@ -180,10 +194,10 @@ while advance(scene) && isvalid(tp.Parent) % [ORIGINAL]
             lastEwViz = [strobeR * cosd(jamAz), strobeR * sind(jamAz), ... % [ORIGINAL]
                          repmat(jamPos(3), numel(strobeR), 1)];
 
-              %Frequency agility dilutes narrowband spot jamming, NOT barrage noise
-            agilityFactor = 1.0;  
-            if eccmEnabled && isSpotJammer  
-                agilityFactor = numWaveforms;  
+            % Frequency agility dilutes narrowband spot jamming, NOT barrage noise
+            agilityFactor = 1.0;
+            if eccmEnabled && isSpotJammer
+                agilityFactor = numWaveforms;
             end
 
             % 2. Suppress detections where Jamming-to-Signal exceeds burn-through [ORIGINAL]
@@ -205,7 +219,7 @@ while advance(scene) && isvalid(tp.Parent) % [ORIGINAL]
                 end
             end
             dets    = dets(keep); % [ORIGINAL]
-            detMeta = detMeta(keep, :);   %Keep metadata aligned with surviving detections
+            detMeta = detMeta(keep, :); % Keep metadata aligned with surviving detections
 
             if (jamRange / sqrt(agilityFactor)) > selfBurnThroughRange % [MODIFIED FOR ECCM]
                 jamStatus = "JAMMING (MASKED)"; % [ORIGINAL]
@@ -218,51 +232,76 @@ while advance(scene) && isvalid(tp.Parent) % [ORIGINAL]
     end
 
     % =====================================================================
-    % [ECCM HOOK] - Waveform Correlation & Chirp-Polarity Consistency Gate   
+    % [ECCM HOOK] - Waveform Correlation & Chirp-Polarity Consistency Gate
     % =====================================================================
-    rejectedCount = 0;  
-    if eccmEnabled && ~isempty(dets)  
-        validMask    = true(size(dets));       
-        newTargetObs = zeros(numel(dets), 5);  
+    rejectedCount = 0;
+    if eccmEnabled && ~isempty(dets)
+        validMask        = true(size(dets));
+        newTargetObs     = zeros(numel(dets), 6);
+        validMatchedPrev = false(size(prevTargetObs, 1), 1);
+        rejectedPrev     = false(size(prevTargetObs, 1), 1);
 
-        for k = 1:numel(dets)  
-            mPos      = dets{k}.Measurement(1:3);  
-            detR      = norm(mPos);                
-            detAz     = atan2d(mPos(2), mPos(1));  
-            wfID      = detMeta(k, 1);             
-            snrMargin = detMeta(k, 2);             
+        for k = 1:numel(dets)
+            mPos      = dets{k}.Measurement(1:3);
+            detR      = norm(mPos);
+            detAz     = atan2d(mPos(2), mPos(1));
+            wfID      = detMeta(k, 1);
+            snrMargin = detMeta(k, 2);
+            detChirp  = detMeta(k, 4);
 
-            % Stage 1: Orthogonal Waveform Matched-Filter Check   
-            if wfID ~= activeWfID || snrMargin < 0  
-                validMask(k)  = false;  
-                rejectedCount = rejectedCount + 1;  
-                continue;  
+            % Stage 1: Orthogonal Waveform Matched-Filter Check
+            if wfID ~= activeWfID || snrMargin < 0
+                validMask(k)  = false;
+                rejectedCount = rejectedCount + 1;
+                continue;
             end
 
-            % Stage 2: Alternating Up/Down Chirp Range-Consistency Check (against RGPO)   
-            if ~isempty(prevTargetObs)  
-                dtObs      = simTime - prevTargetObs(:, 1);  
-                azMatch    = abs(mod(detAz - prevTargetObs(:, 3) + 180, 360) - 180) < 2.5;  
-                candidates = find(dtObs > 0 & dtObs < 0.5 & azMatch);  
+            % Stage 2: Velocity-Compensated Up/Down Chirp Consistency Check (against RGPO)
+            estVel = 0;
+            hasVel = 0;
+            if ~isempty(prevTargetObs)
+                dtObs      = simTime - prevTargetObs(:, 1);
+                azMatch    = abs(mod(detAz - prevTargetObs(:, 3) + 180, 360) - 180) < 3.0;
+                candidates = find(dtObs > 0.05 & dtObs < 1.5 & azMatch);
 
-                if ~isempty(candidates)  
-                    [~, bestIdx] = min(abs(detR - prevTargetObs(candidates, 2)));  
-                    prevIdx      = candidates(bestIdx);  
-                    prevR        = prevTargetObs(prevIdx, 2);  
-                    prevSign     = prevTargetObs(prevIdx, 4);  
+                if ~isempty(candidates)
+                    prevR    = prevTargetObs(candidates, 2);
+                    prevSign = prevTargetObs(candidates, 4);
+                    prevVel  = prevTargetObs(candidates, 5);
+                    prevHasV = prevTargetObs(candidates, 6);
+                    dtCand   = dtObs(candidates);
 
-                    % Reject abrupt range-coupling reversals between opposite chirp slopes   
-                    if prevSign ~= chirpSign && abs(detR - prevR) > chirpGateThresh  
-                        validMask(k)  = false;  
-                        rejectedCount = rejectedCount + 1;  
+                    % Predict expected range from prior radial velocity
+                    rPred = prevR + prevHasV .* prevVel .* dtCand;
+                    [minErr, bestIdx] = min(abs(detR - rPred));
+                    prevIdx = candidates(bestIdx);
+
+                    % Reject abrupt range-coupling reversals between opposite chirp slopes
+                    if prevHasV(bestIdx) && prevSign(bestIdx) ~= detChirp && minErr > chirpGateThresh
+                        validMask(k)          = false;
+                        rejectedCount         = rejectedCount + 1;
+                        rejectedPrev(prevIdx) = true;
+                        continue;
                     end
+
+                    estVel                    = (detR - prevR(bestIdx)) / dtCand(bestIdx);
+                    hasVel                    = 1;
+                    validMatchedPrev(prevIdx) = true;
                 end
             end
 
-            newTargetObs(k, :) = [simTime, detR, detAz, chirpSign, 0];  
+            newTargetObs(k, :) = [simTime, detR, detAz, detChirp, estVel, hasVel];
         end
-        dets          = dets(validMask);  
-        prevTargetObs = newTargetObs(validMask, :);  
+
+        dets = dets(validMask);
+
+        % Keep unmatched targets' history intact; purge replaced, rejected-only, and stale (>1.5 s) rows
+        if ~isempty(prevTargetObs)
+            dropPrev      = validMatchedPrev | (rejectedPrev & ~validMatchedPrev);
+            keepPrev      = ~dropPrev & ((simTime - prevTargetObs(:, 1)) < 1.5);
+            prevTargetObs = prevTargetObs(keepPrev, :);
+        end
+        prevTargetObs = [prevTargetObs; newTargetObs(validMask, :)];
     end
 
     % --- [ORIGINAL] Update GNN Tracker ---

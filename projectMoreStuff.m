@@ -1,53 +1,54 @@
-% Radar Sim with ECM and ECCM
+%% AESA Radar Simulation - DRFM Deception, Noise Jamming & Waveform Diversity ECCM
 clear; clc; close all;
 rng(42); % Lock random seed so identical configurations produce identical runs
 
-% Scenario Setup
-dwellRate = 40; % 40 Hz (25 ms per dwell)
-scene     = trackingScenario('UpdateRate', dwellRate, 'StopTime', 40);
+%% 1. Scenario & Two Air Targets (NED: X = North, Y = East, Z = Down)    
+dwellRate = 40; % 40 Hz (25 ms per dwell)    
+scene     = trackingScenario('UpdateRate', dwellRate, 'StopTime', 40);     
 
-radarPlat = platform(scene); % Stationary ground radar at [0, 0, 0]
+radarPlat = platform(scene); % Stationary ground radar at [0, 0, 0]    
 
-% Both aircraft stay inside +/-30 deg azimuth and +12 to +28 deg elevation
-tgt1 = platform(scene);
-tgt1.Trajectory = waypointTrajectory([8500 -3200 -2000; 4500 2200 -2000], [0 40]);
+% Both aircraft stay inside +/-30 deg azimuth and +12 to +28 deg elevation    
+tgt1 = platform(scene);     
+tgt1.Trajectory = waypointTrajectory([8500 -3200 -2000; 4500 2200 -2000], [0 40]);     
 
-tgt2 = platform(scene); 
-tgt2.Trajectory = waypointTrajectory([7200 2800 -2500; 4200 -2200 -2500], [0 40]);
+tgt2 = platform(scene);     
+tgt2.Trajectory = waypointTrajectory([7200 2800 -2500; 4200 -2200 -2500], [0 40]);     
 
-% ECM & ECCM Configuration
+%% 2. Electronic Warfare (EW) & ECCM Configuration
+% -- EW Parameters ---
+% Options: "None" | "RGPO" | "FalseTargets" | "NoiseJamming" 
+ewMode = "NoiseJamming"; % Set to desired mode ("None", "RGPO", "FalseTargets", "NoiseJamming")
 
-% Options: "None" | "RGPO" | "FalseTargets" | "NoiseJamming"
-ewMode = "RGPO";
-
-% Noise Jamming Parameters (ECM source is Target 2) 
+% Noise Jamming Parameters (Target 2 = Self-Screening / Escort Jammer) 
 selfBurnThroughRange = 5700; % m: range where Target 2 burns through its own noise
-beamwidthAz          = 6;    % deg, matches radar azimuth FieldOfView(1)
-sidelobeFloor        = 10^(-25/10); % -25 dB sidelobe level
+beamwidthAz          = 6;    % deg: matches radar azimuth FieldOfView(1) 
+sidelobeFloor        = 10^(-25/10); % -25 dB AESA sidelobe level
 
+% ---  Nominal Radar Resolution & Imaging Parameters ---
 c_light          = 3e8;                  % Speed of light (m/s)
-fc_nom           = 3e9;                  % Nominal carrier freq (3 GHz -> wavelength = 10 cm)
-Bw               = 2.8e6;                % Chirp bandwidth (Hz)
+fc_nom           = 3e9;                  % Nominal S-band carrier (3 GHz -> lambda = 10 cm)
+Bw               = 2.8e6;                % LFM chirp bandwidth (Hz) shared with Section 7 & 8
 dR_m             = c_light / (2 * Bw);   % Derived range resolution (53.6 m)
 enableImagingFig = true;                 % Set false to hide Section 8 imaging figure
 
-% ECCM Params
+% --- Waveform Diversity ECCM Parameters ---
 eccmEnabled      = false;   % Toggle waveform diversity ECCM on/off
 numWaveforms     = 8;      % Size of orthogonal waveform library
-crossCorrGain_dB = 25;     % Matched filter rejection for mismatched waveforms (dB)
-chirpCouplingSec = 0.25;   % Range-Doppler coupling constant (s) for up/down chirps
-chirpGateThresh  = 25;     % Max allowable range jump on chirp flip (m) before being rejected
-isSpotJammer     = false;   % false = Barrage Noise; true = Spot Noise
+crossCorrGain_dB = 25;     % Matched-filter rejection for mismatched waveforms (dB)
+chirpCouplingSec = 0.25;   % Range-Doppler coupling constant (s) for up/down LFM chirps
+chirpGateThresh  = 25;     % Max velocity-compensated range jump on chirp flip (m)
+isSpotJammer     = true;   % false = Barrage Noise (ECCM ineffective); true = Spot Noise
 
-dwellCount       = 0;             % Current dwell index for waveform hopping
-tgt2Chirp        = 1;             % Tracks per-target chirp alternation on Target 2
+dwellCount       = 0;             % Tracks current dwell index for waveform hopping
+tgt2Chirp        = 1;             % Tracks per-target AESA chirp alternation on Target 2
 prevTargetObs    = zeros(0, 6);   % Rolling history: [simTime, range, az, chirpSign, rangeRate, hasVel]
 
-% Radar Setup
-radar = radarDataGenerator(1, ...
+%% 3. Built-In Electronically Scanned AESA Radar & GNN Tracker    
+radar = radarDataGenerator(1, ...     
     'ScanMode', 'Electronic', ...
     'FieldOfView', [beamwidthAz; 60], ...
-    'RangeResolution', dR_m, ...
+    'RangeResolution', dR_m, ...      Coupled to Bw = 2.8 MHz (53.6 m)
     'UpdateRate', dwellRate, ...
     'ReferenceRange', 15000, ...
     'ReferenceRCS', 10, ...
@@ -55,128 +56,132 @@ radar = radarDataGenerator(1, ...
     'HasElevation', true, ...
     'DetectionCoordinates', 'Body');
 
-% Confirm on 2 hits within 35 dwells, delete after 45 missed dwells
-tracker = trackerGNN( ... 
+% Thresholds in dwell steps (40 Hz, max allowed value = 50):    
+% Confirm on 2 hits within 35 dwells (0.875 s); delete after 45 missed dwells (1.125 s)    
+tracker = trackerGNN( ...     
     'FilterInitializationFcn', @initcvekf, ...
     'AssignmentThreshold', 160, ...
     'ConfirmationThreshold', [2 35], ...
     'DeletionThreshold', [45 45]);
 
-% Radar scope display
-tp          = theaterPlot('XLimits', [-1000 11000], 'YLimits', [-6000 6000], 'ZLimits', [-4000 500]);
-covPlotter  = coveragePlotter(tp, 'DisplayName', 'AESA Beam', 'Color', 'g');
-platPlotter = platformPlotter(tp, 'DisplayName', 'True Aircraft', 'Marker', 'd');
-detPlotter  = detectionPlotter(tp, 'DisplayName', 'Radar Detections', 'Marker', 's');
-jamPlotter  = detectionPlotter(tp, 'DisplayName', 'EW Strobe / Decoy', ...
+%% 4. Built-In Tactical Display (theaterPlot)    
+tp          = theaterPlot('XLimits', [-1000 11000], 'YLimits', [-6000 6000], 'ZLimits', [-4000 500]);     
+covPlotter  = coveragePlotter(tp, 'DisplayName', 'AESA Beam', 'Color', 'g');     
+platPlotter = platformPlotter(tp, 'DisplayName', 'True Aircraft', 'Marker', 'd');     
+detPlotter  = detectionPlotter(tp, 'DisplayName', 'Radar Detections', 'Marker', 's');     
+jamPlotter  = detectionPlotter(tp, 'DisplayName', 'EW Strobe / Decoy', ...     
     'Marker', '^', 'MarkerFaceColor', 'r', 'MarkerEdgeColor', 'r');
-trkPlotter  = trackPlotter(tp, 'DisplayName', 'Confirmed Tracks', 'Marker', 'o');
-view(tp.Parent, 90, 90);
+trkPlotter  = trackPlotter(tp, 'DisplayName', 'Confirmed Tracks', 'Marker', 'o');     
+view(tp.Parent, 90, 90); % Top-down view: North (+X) Up, East (+Y) Right    
+% 
+%% 5. Simulation Loop
+confirmedTracks = objectTrack.empty;     
+lastEwViz       = zeros(0, 3);       % Keeps decoy/strobe markers visible between sweeps    
 
-% Simulation Loop
-confirmedTracks = objectTrack.empty;
-lastEwViz       = zeros(0, 3);
-
-% Logger for metrics
+% --- Performance & Geometry History Logger ---
 history = struct('time', [], 'r1', [], 'r2', [], 'az1', [], 'az2', [], 'pos2', zeros(0, 3), ...
                  'snr1_dB', [], 'snr2_dB', [], 'sj2_dB', [], ...
                  'rmse1', [], 'rmse2', [], 'falseTracks', [], 'rejectedDets', []);
 
-while advance(scene) && isvalid(tp.Parent) 
-    simTime = scene.SimulationTime;
-    targets = targetPoses(radarPlat);
+while advance(scene) && isvalid(tp.Parent)     
+    simTime = scene.SimulationTime;     
+    targets = targetPoses(radarPlat);     
 
-    % Generate 3D radar detections (real targets or false alarms)
-    dets = radar(targets, simTime);
+    % Generate 3D radar detections (real targets + false alarms)    
+    dets = radar(targets, simTime);     
 
+    % --- Select Active Dwell Waveform & Chirp Polarity ---
     dwellCount = dwellCount + 1;
     activeWfID = mod(dwellCount - 1, numWaveforms) + 1; % Hop orthogonal waveform ID
     chirpSign  = (-1)^dwellCount;                       % Alternate +1 (up) / -1 (down) chirp
     detMeta    = repmat([activeWfID, 12.0, 0.0, chirpSign], numel(dets), 1); % [wfID, snrMargin_dB, chirpBias_m, chirpSign]
 
-    % ECM Module
-    pullDist  = 0;         % [ORIGINAL]
-    rgpoPhase = "STANDBY"; % [ORIGINAL]
-    jamStatus = "STANDBY"; % [ORIGINAL]
-    jamRange  = norm(tgt2.Position); % [ORIGINAL]
+    % =====================================================================
+    % [EW MODULE] - Jamming / Deception on Target 2 (Starts at t = 6 s)
+    % =====================================================================
+    pullDist  = 0;             
+    rgpoPhase = "STANDBY";     
+    jamStatus = "STANDBY";     
+    jamRange  = norm(tgt2.Position);     
 
-    if ewMode ~= "None" && simTime >= 6 % [ORIGINAL]
-        jamPos = tgt2.Position(:); % 3x1 NED position of jammer aircraft [ORIGINAL]
-        jamAz  = atan2d(jamPos(2), jamPos(1)); % [ORIGINAL]
+    if ewMode ~= "None" && simTime >= 6     
+        jamPos = tgt2.Position(:); % 3x1 NED position of jammer aircraft    
+        jamAz  = atan2d(jamPos(2), jamPos(1));     
 
-        % Check if the scanning AESA beam illuminated Target 2 on this dwell [ORIGINAL]
-        idxTgt2 = 0; % [ORIGINAL]
-        for k = 1:numel(dets) % [ORIGINAL]
-            if norm(dets{k}.Measurement(1:3) - jamPos) < 150 % [ORIGINAL]
-                idxTgt2 = k; % [ORIGINAL]
-                break; % [ORIGINAL]
+        % Check if the scanning AESA beam illuminated Target 2 on this dwell    
+        idxTgt2 = 0;     
+        for k = 1:numel(dets)     
+            if norm(dets{k}.Measurement(1:3) - jamPos) < 150     
+                idxTgt2 = k;     
+                break;     
             end
         end
 
-        if ewMode == "RGPO" % [ORIGINAL]
-            cycleTime = mod(simTime - 6, 18); % 2 s hook + 12 s walk-off + 4 s dump [ORIGINAL]
+        if ewMode == "RGPO"     
+            cycleTime = mod(simTime - 6, 18); % 2 s hook + 12 s walk-off + 4 s dump    
 
-            if cycleTime < 2 % [ORIGINAL]
-                % Phase 1: HOOK (hold at 0 m to capture the radar's range gate) [ORIGINAL]
-                rgpoPhase = "HOOK"; % [ORIGINAL]
-                pullDist  = 0; % [ORIGINAL]
-                if idxTgt2 > 0 % [ORIGINAL]
+            if cycleTime < 2     
+                % Phase 1: HOOK (hold at 0 m to capture the radar's range gate)    
+                rgpoPhase = "HOOK";     
+                pullDist  = 0;     
+                if idxTgt2 > 0     
                     tgt2Chirp           = -tgt2Chirp; % Alternate chirp on each Target 2 revisit
                     detMeta(idxTgt2, 4) = tgt2Chirp;
-                    lastEwViz           = jamPos.'; % [ORIGINAL]
+                    lastEwViz           = jamPos.';     
                 end
 
-            elseif cycleTime < 14 % [ORIGINAL]
-                % Phase 2: WALK-OFF (gentler 16 m/s^2 ramp to +1,152 m so CV filter stays locked) [ORIGINAL]
-                rgpoPhase = "WALK-OFF"; % [ORIGINAL]
-                dt        = cycleTime - 2; % [ORIGINAL]
-                pullDist  = 8 * dt^2; % [ORIGINAL]
+            elseif cycleTime < 14     
+                % Phase 2: WALK-OFF (gentler 16 m/s^2 ramp to +1,152 m so CV filter stays locked)    
+                rgpoPhase = "WALK-OFF";     
+                dt        = cycleTime - 2;     
+                pullDist  = 8 * dt^2;     
                 pullRate  = 16 * dt;  % Instantaneous walk-off velocity (m/s)
 
-                if idxTgt2 > 0 % [ORIGINAL]
+                if idxTgt2 > 0     
                     tgt2Chirp = -tgt2Chirp; % AESA scheduler alternates chirp on each revisit
-                    uLos      = jamPos / norm(jamPos); % [ORIGINAL]
+                    uLos      = jamPos / norm(jamPos);     
 
                     % Uncompensated delay repeater induces opposite range-Doppler
                     % coupling bias on up-chirps (+1) vs. down-chirps (-1)
                     chirpBias = eccmEnabled * (tgt2Chirp * chirpCouplingSec * pullRate);
 
-                    spoofPos             = jamPos + (pullDist + chirpBias) * uLos; % [MODIFIED FOR ECCM]
-                    spoofDet             = dets{idxTgt2}; % [ORIGINAL]
-                    spoofDet.Measurement = spoofPos; % [ORIGINAL]
+                    spoofPos             = jamPos + (pullDist + chirpBias) * uLos; 
+                    spoofDet             = dets{idxTgt2}; 
+                    spoofDet.Measurement = spoofPos; 
 
                     if eccmEnabled
                         % Leading-edge / multi-bin receiver retains skin echo alongside repeater
                         detMeta(idxTgt2, 4) = tgt2Chirp;
-                        dets{end+1}         = spoofDet; %#ok<SAGROW>
-                        detMeta(end+1, :)   = [activeWfID, 15.0, chirpBias, tgt2Chirp]; %#ok<SAGROW>
+                        dets{end+1}         = spoofDet; 
+                        detMeta(end+1, :)   = [activeWfID, 15.0, chirpBias, tgt2Chirp];
                     else
                         % Without ECCM, higher-power repeater captures the single range gate
-                        dets{idxTgt2}       = spoofDet; % [ORIGINAL]
+                        dets{idxTgt2}       = spoofDet; 
                         detMeta(idxTgt2, :) = [activeWfID, 15.0, chirpBias, tgt2Chirp];
                     end
-                    lastEwViz = spoofPos.'; % [ORIGINAL]
+                    lastEwViz = spoofPos.'; 
                 end
 
-            else % [ORIGINAL]
-                % Phase 3: DUMP (4 s off so hijacked track dies & radar re-confirms Target 2) [ORIGINAL]
-                rgpoPhase = "DUMP"; % [ORIGINAL]
-                pullDist  = 0; % [ORIGINAL]
-                lastEwViz = zeros(0, 3); % [ORIGINAL]
+            else %
+                % Phase 3: DUMP (4 s off so hijacked track dies & radar re-confirms Target 2)    
+                rgpoPhase = "DUMP";
+                pullDist  = 0; 
+                lastEwViz = zeros(0, 3); 
             end
 
-        elseif ewMode == "FalseTargets" % DRFM Mode
-            if idxTgt2 > 0 %
-                % Two ghost wingmen flying in formation with Target 2
-                offsets   = [ 600 -1000 0; ...
+        elseif ewMode == "FalseTargets" 
+            if idxTgt2 > 0     
+                % Two ghost wingmen flying in formation with Target 2 (NED meters) 
+                offsets   = [ 600 -1000 0; ... 
                              -500  1100 0];
-                lastEwViz = zeros(size(offsets, 1), 3);
+                lastEwViz = zeros(size(offsets, 1), 3); 
 
-                for g = 1:size(offsets, 1)
-                    spoofPos             = jamPos + offsets(g, :).';
+                for g = 1:size(offsets, 1) 
+                    spoofPos             = jamPos + offsets(g, :).'; 
                     spoofDet             = dets{idxTgt2};
-                    spoofDet.Measurement = spoofPos;
-                    dets{end+1}          = spoofDet;
-                    lastEwViz(g, :)      = spoofPos.'; % [ORIGINAL]
+                    spoofDet.Measurement = spoofPos; 
+                    dets{end+1}          = spoofDet; 
+                    lastEwViz(g, :)      = spoofPos.'; 
 
                     % Ghosts closer in range than Target 2 must replay a prior
                     % dwell's waveform -> mismatched wfID when waveform diversity is active
@@ -192,10 +197,10 @@ while advance(scene) && isvalid(tp.Parent)
                 end
             end
 
-        elseif ewMode == "NoiseJamming" % [ORIGINAL]
-            % 1. Visualize angle-only noise strobe along Target 2's bearing [ORIGINAL]
-            strobeR   = (1000:600:10600).'; % [ORIGINAL]
-            lastEwViz = [strobeR * cosd(jamAz), strobeR * sind(jamAz), ... % [ORIGINAL]
+        elseif ewMode == "NoiseJamming" % 
+            % 1. Visualize angle-only noise strobe along Target 2's bearing
+            strobeR   = (1000:600:10600).';     
+            lastEwViz = [strobeR * cosd(jamAz), strobeR * sind(jamAz), ...
                          repmat(jamPos(3), numel(strobeR), 1)];
 
             % Frequency agility dilutes narrowband spot jamming, NOT barrage noise
@@ -204,35 +209,35 @@ while advance(scene) && isvalid(tp.Parent)
                 agilityFactor = numWaveforms;
             end
 
-            % 2. Suppress detections where Jamming-to-Signal exceeds burn-through [ORIGINAL]
-            keep = true(size(dets)); % [ORIGINAL]
-            for k = 1:numel(dets) % [ORIGINAL]
-                mPos   = dets{k}.Measurement(1:3); % [ORIGINAL]
-                detR   = norm(mPos); % [ORIGINAL]
-                detAz  = atan2d(mPos(2), mPos(1)); % [ORIGINAL]
-                azDiff = mod(detAz - jamAz + 180, 360) - 180; % [ORIGINAL]
+            % 2. Suppress detections where Jamming-to-Signal exceeds burn-through
+            keep = true(size(dets)); 
+            for k = 1:numel(dets) 
+                mPos   = dets{k}.Measurement(1:3);
+                detR   = norm(mPos); 
+                detAz  = atan2d(mPos(2), mPos(1)); 
+                azDiff = mod(detAz - jamAz + 180, 360) - 180; 
 
-                % One-way antenna gain toward jammer (Gaussian mainlobe + sidelobe floor) [ORIGINAL]
-                gJam = max(exp(-2.7726 * (azDiff / beamwidthAz)^2), sidelobeFloor); % [ORIGINAL]
+                % One-way antenna gain toward jammer (Gaussian mainlobe + sidelobe floor)
+                gJam = max(exp(-2.7726 * (azDiff / beamwidthAz)^2), sidelobeFloor);
 
-                % S/J margin relative to burn-through threshold (1.0 = 0 dB burn-through) [MODIFIED FOR ECCM]
+                % S/J margin relative to burn-through threshold (1.0 = 0 dB burn-through) 
                 sjMargin = agilityFactor * (selfBurnThroughRange^2 * jamRange^2) / (gJam * detR^4);
 
-                if sjMargin < 1.0 % [ORIGINAL]
-                    keep(k) = false; % Raised CFAR noise floor masks the detection [ORIGINAL]
+                if sjMargin < 1.0 
+                    keep(k) = false; % Raised CFAR noise floor masks the detection    
                 end
             end
-            dets    = dets(keep); % [ORIGINAL]
+            dets    = dets(keep); 
             detMeta = detMeta(keep, :); % Keep metadata aligned with surviving detections
 
-            if (jamRange / sqrt(agilityFactor)) > selfBurnThroughRange % [MODIFIED FOR ECCM]
-                jamStatus = "JAMMING (MASKED)"; % [ORIGINAL]
-            else % [ORIGINAL]
-                jamStatus = "BURN-THROUGH"; % [ORIGINAL]
+            if (jamRange / sqrt(agilityFactor)) > selfBurnThroughRange 
+                jamStatus = "JAMMING (MASKED)";
+            else 
+                jamStatus = "BURN-THROUGH";
             end
         end
-    else % [ORIGINAL]
-        lastEwViz = zeros(0, 3); % [ORIGINAL]
+    else 
+        lastEwViz = zeros(0, 3); 
     end
 
     % =====================================================================
@@ -308,106 +313,106 @@ while advance(scene) && isvalid(tp.Parent)
         prevTargetObs = [prevTargetObs; newTargetObs(validMask, :)];
     end
 
-    % --- [ORIGINAL] Update GNN Tracker ---
-    if isLocked(tracker) || ~isempty(dets) % [ORIGINAL]
-        confirmedTracks = tracker(dets, simTime); % [ORIGINAL]
-    else % [ORIGINAL]
-        confirmedTracks = objectTrack.empty; % [ORIGINAL]
+    % ---  Update GNN Tracker ---
+    if isLocked(tracker) || ~isempty(dets) 
+        confirmedTracks = tracker(dets, simTime); 
+    else 
+        confirmedTracks = objectTrack.empty; 
     end
 
-    % --- [NEW - METRICS] Compute & Record Dwell Performance Metrics ---
-    r1      = norm(tgt1.Position); % [NEW - METRICS]
-    r2      = norm(tgt2.Position); % [NEW - METRICS]
-    snr1_dB = 13.2 + 40 * log10(15000 / r1); % [NEW - METRICS] Analytical SNR from ReferenceRange
-    snr2_dB = 13.2 + 40 * log10(15000 / r2); % [NEW - METRICS]
+    %  Compute & Record Dwell Performance Metrics ---
+    r1      = norm(tgt1.Position);   
+    r2      = norm(tgt2.Position);   
+    snr1_dB = 13.2 + 40 * log10(15000 / r1);    Analytical SNR from ReferenceRange
+    snr2_dB = 13.2 + 40 * log10(15000 / r2);   
 
-    if ewMode == "NoiseJamming" && simTime >= 6 % [NEW - METRICS]
-        effAgility = 1.0 + eccmEnabled * isSpotJammer * (numWaveforms - 1); % [NEW - METRICS]
-        sj2_dB     = 10 * log10(effAgility * (selfBurnThroughRange^2) / (r2^2)); % [NEW - METRICS]
-    else % [NEW - METRICS]
-        sj2_dB = NaN; % [NEW - METRICS] Undefined (no noise jammer active)
+    if ewMode == "NoiseJamming" && simTime >= 6   
+        effAgility = 1.0 + eccmEnabled * isSpotJammer * (numWaveforms - 1);   
+        sj2_dB     = 10 * log10(effAgility * (selfBurnThroughRange^2) / (r2^2));   
+    else   
+        sj2_dB = NaN;    %Undefined (no noise jammer active)
     end
 
-    err1 = NaN; err2 = NaN; falseTrkCount = 0; % [NEW - METRICS]
-    if ~isempty(confirmedTracks) % [NEW - METRICS]
-        [trkPosTmp, ~] = getTrackPositions(confirmedTracks, [1 0 0 0 0 0; 0 0 1 0 0 0; 0 0 0 0 1 0]); % [NEW - METRICS]
-        for i = 1:size(trkPosTmp, 1) % [NEW - METRICS]
-            d1 = norm(trkPosTmp(i, :) - tgt1.Position); % [NEW - METRICS]
-            d2 = norm(trkPosTmp(i, :) - tgt2.Position); % [NEW - METRICS]
-            if d1 < 250 && (isnan(err1) || d1 < err1) % [NEW - METRICS]
-                err1 = d1; % [NEW - METRICS]
-            elseif d2 < 250 && (isnan(err2) || d2 < err2) % [NEW - METRICS]
-                err2 = d2; % [NEW - METRICS]
-            else % [NEW - METRICS]
-                falseTrkCount = falseTrkCount + 1; % [NEW - METRICS]
+    err1 = NaN; err2 = NaN; falseTrkCount = 0;   
+    if ~isempty(confirmedTracks)   
+        [trkPosTmp, ~] = getTrackPositions(confirmedTracks, [1 0 0 0 0 0; 0 0 1 0 0 0; 0 0 0 0 1 0]);   
+        for i = 1:size(trkPosTmp, 1)   
+            d1 = norm(trkPosTmp(i, :) - tgt1.Position);   
+            d2 = norm(trkPosTmp(i, :) - tgt2.Position);   
+            if d1 < 250 && (isnan(err1) || d1 < err1)   
+                err1 = d1;   
+            elseif d2 < 250 && (isnan(err2) || d2 < err2)   
+                err2 = d2;   
+            else   
+                falseTrkCount = falseTrkCount + 1;   
             end
         end
     end
 
-    history.time(end+1)         = simTime;       % [NEW - METRICS]
-    history.r1(end+1)           = r1;            % [NEW - IMAGING]
-    history.r2(end+1)           = r2;            % [NEW - METRICS]
-    history.az1(end+1)          = atan2d(tgt1.Position(2), tgt1.Position(1)); % [NEW - IMAGING]
-    history.az2(end+1)          = atan2d(tgt2.Position(2), tgt2.Position(1)); % [NEW - IMAGING]
-    history.pos2(end+1, :)      = tgt2.Position; % [NEW - IMAGING]
-    history.snr1_dB(end+1)      = snr1_dB;       % [NEW - METRICS]
-    history.snr2_dB(end+1)      = snr2_dB;       % [NEW - METRICS]
-    history.sj2_dB(end+1)       = sj2_dB;        % [NEW - METRICS]
-    history.rmse1(end+1)        = err1;          % [NEW - METRICS]
-    history.rmse2(end+1)        = err2;          % [NEW - METRICS]
-    history.falseTracks(end+1)  = falseTrkCount; % [NEW - METRICS]
-    history.rejectedDets(end+1) = rejectedCount; % [NEW - METRICS]
+    history.time(end+1)         = simTime;         
+    history.r1(end+1)           = r1;             
+    history.r2(end+1)           = r2;              
+    history.az1(end+1)          = atan2d(tgt1.Position(2), tgt1.Position(1)); 
+    history.az2(end+1)          = atan2d(tgt2.Position(2), tgt2.Position(1)); 
+    history.pos2(end+1, :)      = tgt2.Position; 
+    history.snr1_dB(end+1)      = snr1_dB;         
+    history.snr2_dB(end+1)      = snr2_dB;         
+    history.sj2_dB(end+1)       = sj2_dB;          
+    history.rmse1(end+1)        = err1;            
+    history.rmse2(end+1)        = err2;            
+    history.falseTracks(end+1)  = falseTrkCount;   
+    history.rejectedDets(end+1) = rejectedCount;   
 
-    % --- [ORIGINAL + FIX] Update Built-In Tactical Display ---
-    if isvalid(tp.Parent) % [FIX] Guard against closing the figure mid-dwell
-        plotCoverage(covPlotter, coverageConfig(radar)); % [ORIGINAL]
-        plotPlatform(platPlotter, [tgt1.Position; tgt2.Position]); % [ORIGINAL]
+    %  Update Built-In Tactical Display ---
+    if isvalid(tp.Parent) %  Guard against closing the figure mid-dwell
+        plotCoverage(covPlotter, coverageConfig(radar)); 
+        plotPlatform(platPlotter, [tgt1.Position; tgt2.Position]);
 
-        if ~isempty(dets) % [ORIGINAL]
-            detPos = cellfun(@(d) d.Measurement(1:3)', dets, 'UniformOutput', false); % [ORIGINAL]
-            plotDetection(detPlotter, vertcat(detPos{:})); % [ORIGINAL]
-        else % [ORIGINAL]
-            plotDetection(detPlotter, zeros(0, 3)); % [ORIGINAL]
+        if ~isempty(dets)
+            detPos = cellfun(@(d) d.Measurement(1:3)', dets, 'UniformOutput', false); 
+            plotDetection(detPlotter, vertcat(detPos{:}));
+        else
+            plotDetection(detPlotter, zeros(0, 3)); 
         end
 
-        plotDetection(jamPlotter, lastEwViz); % [ORIGINAL]
+        plotDetection(jamPlotter, lastEwViz);     
 
-        if ~isempty(confirmedTracks) % [ORIGINAL]
-            [trkPos, trkCov] = getTrackPositions(confirmedTracks, [1 0 0 0 0 0; 0 0 1 0 0 0; 0 0 0 0 1 0]); % [ORIGINAL]
-            labels = arrayfun(@(t) sprintf('TRK %d', t.TrackID), confirmedTracks(:), 'UniformOutput', false); % [ORIGINAL]
-            plotTrack(trkPlotter, trkPos, trkCov, labels); % [ORIGINAL]
-        else % [ORIGINAL]
-            plotTrack(trkPlotter, zeros(0, 3)); % [ORIGINAL]
+        if ~isempty(confirmedTracks)     
+            [trkPos, trkCov] = getTrackPositions(confirmedTracks, [1 0 0 0 0 0; 0 0 1 0 0 0; 0 0 0 0 1 0]);     
+            labels = arrayfun(@(t) sprintf('TRK %d', t.TrackID), confirmedTracks(:), 'UniformOutput', false);     
+            plotTrack(trkPlotter, trkPos, trkCov, labels);     
+        else     
+            plotTrack(trkPlotter, zeros(0, 3));     
         end
 
-        if isvalid(tp.Parent) % [FIX] Re-verify before updating title
-            if ewMode == "RGPO" % [ORIGINAL]
-                title(tp.Parent, sprintf('t = %.1f s  |  RGPO [%s]  Pull-Off: +%.0f m  |  Tracks: %d', ... % [ORIGINAL]
+        if isvalid(tp.Parent) %       Re-verify before updating title
+            if ewMode == "RGPO"     
+                title(tp.Parent, sprintf('t = %.1f s  |  RGPO [%s]  Pull-Off: +%.0f m  |  Tracks: %d', ...     
                     simTime, rgpoPhase, pullDist, numel(confirmedTracks)));
-            elseif ewMode == "NoiseJamming" % [ORIGINAL]
-                title(tp.Parent, sprintf('t = %.1f s  |  Noise [%s]  R_j: %.1f / BT: %.1f km  |  Tracks: %d', ... % [ORIGINAL]
+            elseif ewMode == "NoiseJamming"     
+                title(tp.Parent, sprintf('t = %.1f s  |  Noise [%s]  R_j: %.1f / BT: %.1f km  |  Tracks: %d', ...     
                     simTime, jamStatus, jamRange/1000, selfBurnThroughRange/1000, numel(confirmedTracks)));
-            else % [ORIGINAL]
-                title(tp.Parent, sprintf('t = %.1f s  |  Mode: %s  |  Tracks: %d', ... % [ORIGINAL]
+            else     
+                title(tp.Parent, sprintf('t = %.1f s  |  Mode: %s  |  Tracks: %d', ...     
                     simTime, ewMode, numel(confirmedTracks)));
             end
-            drawnow limitrate; % [ORIGINAL]
+            drawnow limitrate;     
         end
-    else % [FIX]
-        break; % [FIX] Exit cleanly to print Section 6 metrics if figure was closed
+    else %      
+        break; %       Exit cleanly to print Section 6 metrics if figure was closed
     end
 end
 
 %% 6. Post-Simulation Performance Readout [NEW - METRICS]
-activeMask = history.time >= 6; % [NEW - METRICS] Evaluate active EW window (t >= 6 s)
-fprintf('\n=== PERFORMANCE SUMMARY (Mode: %s | ECCM: %d) ===\n', ewMode, eccmEnabled); % [NEW - METRICS]
-fprintf('Target 1 Continuity: %.1f%% | Mean Position Error: %.1f m\n', ... % [NEW - METRICS]
-    100 * mean(~isnan(history.rmse1(activeMask))), mean(history.rmse1(activeMask), 'omitnan')); % [NEW - METRICS]
-fprintf('Target 2 Continuity: %.1f%% | Mean Position Error: %.1f m\n', ... % [NEW - METRICS]
-    100 * mean(~isnan(history.rmse2(activeMask))), mean(history.rmse2(activeMask), 'omitnan')); % [NEW - METRICS]
-fprintf('Avg False Tracks/Dwell: %.2f | Total ECCM Rejections: %d\n', ... % [NEW - METRICS]
-    mean(history.falseTracks(activeMask)), sum(history.rejectedDets(activeMask))); % [NEW - METRICS]
-fprintf('Target 2 SNR Range: %.1f dB -> %.1f dB\n', history.snr2_dB(1), history.snr2_dB(end)); % [NEW - METRICS]
+activeMask = history.time >= 6;    Evaluate active EW window (t >= 6 s)
+fprintf('\n=== PERFORMANCE SUMMARY (Mode: %s | ECCM: %d) ===\n', ewMode, eccmEnabled);   
+fprintf('Target 1 Continuity: %.1f%% | Mean Position Error: %.1f m\n', ...   
+    100 * mean(~isnan(history.rmse1(activeMask))), mean(history.rmse1(activeMask), 'omitnan'));   
+fprintf('Target 2 Continuity: %.1f%% | Mean Position Error: %.1f m\n', ...   
+    100 * mean(~isnan(history.rmse2(activeMask))), mean(history.rmse2(activeMask), 'omitnan'));   
+fprintf('Avg False Tracks/Dwell: %.2f | Total ECCM Rejections: %d\n', ...   
+    mean(history.falseTracks(activeMask)), sum(history.rejectedDets(activeMask)));   
+fprintf('Target 2 SNR Range: %.1f dB -> %.1f dB\n', history.snr2_dB(1), history.snr2_dB(end));   
 
 %% 7. Pulse Waveform Distortion & SNR/SJNR Analysis Figure [UPDATED - ADAPTIVE CFAR & DARK MODE]
 if ~isempty(history.time)
@@ -572,7 +577,7 @@ if ~isempty(history.time)
     end
 end
 
-%% 8. [NEW - IMAGING] 2D Radar B-Scope, 2D Adaptive CFAR & Resolution Analysis
+%% 8.     2D Radar B-Scope, 2D Adaptive CFAR & Resolution Analysis
 if enableImagingFig && ~isempty(history.time)
     rng(42); % Independent reproducible noise field for the 2D B-scope
 

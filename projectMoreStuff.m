@@ -1,54 +1,53 @@
-%% AESA Radar Simulation - DRFM Deception, Noise Jamming & Waveform Diversity ECCM
+% Radar Sim with ECM and ECCM
 clear; clc; close all;
 rng(42); % Lock random seed so identical configurations produce identical runs
 
-%% 1. Scenario & Two Air Targets (NED: X = North, Y = East, Z = Down) [ORIGINAL]
-dwellRate = 40; % 40 Hz (25 ms per dwell) [ORIGINAL]
-scene     = trackingScenario('UpdateRate', dwellRate, 'StopTime', 40); % [ORIGINAL]
+% Scenario Setup
+dwellRate = 40; % 40 Hz (25 ms per dwell)
+scene     = trackingScenario('UpdateRate', dwellRate, 'StopTime', 40);
 
-radarPlat = platform(scene); % Stationary ground radar at [0, 0, 0] [ORIGINAL]
+radarPlat = platform(scene); % Stationary ground radar at [0, 0, 0]
 
-% Both aircraft stay inside +/-30 deg azimuth and +12 to +28 deg elevation [ORIGINAL]
-tgt1 = platform(scene); % [ORIGINAL]
-tgt1.Trajectory = waypointTrajectory([8500 -3200 -2000; 4500 2200 -2000], [0 40]); % [ORIGINAL]
+% Both aircraft stay inside +/-30 deg azimuth and +12 to +28 deg elevation
+tgt1 = platform(scene);
+tgt1.Trajectory = waypointTrajectory([8500 -3200 -2000; 4500 2200 -2000], [0 40]);
 
-tgt2 = platform(scene); % [ORIGINAL]
-tgt2.Trajectory = waypointTrajectory([7200 2800 -2500; 4200 -2200 -2500], [0 40]); % [ORIGINAL]
+tgt2 = platform(scene); 
+tgt2.Trajectory = waypointTrajectory([7200 2800 -2500; 4200 -2200 -2500], [0 40]);
 
-%% 2. Electronic Warfare (EW) & ECCM Configuration
-% --- [ORIGINAL] EW Parameters ---
-% Options: "None" | "RGPO" | "FalseTargets" | "NoiseJamming" [ORIGINAL]
-ewMode = "RGPO"; % Set to desired mode ("None", "RGPO", "FalseTargets", "NoiseJamming")
+% ECM & ECCM Configuration
 
-% Noise Jamming Parameters (Target 2 = Self-Screening / Escort Jammer) [ORIGINAL]
-selfBurnThroughRange = 5700; % m: range where Target 2 burns through its own noise [ORIGINAL]
-beamwidthAz          = 6;    % deg: matches radar azimuth FieldOfView(1) [ORIGINAL]
-sidelobeFloor        = 10^(-25/10); % -25 dB AESA sidelobe level [ORIGINAL]
+% Options: "None" | "RGPO" | "FalseTargets" | "NoiseJamming"
+ewMode = "RGPO";
 
-% --- [NEW - IMAGING] Nominal Radar Resolution & Imaging Parameters ---
+% Noise Jamming Parameters (ECM source is Target 2) 
+selfBurnThroughRange = 5700; % m: range where Target 2 burns through its own noise
+beamwidthAz          = 6;    % deg, matches radar azimuth FieldOfView(1)
+sidelobeFloor        = 10^(-25/10); % -25 dB sidelobe level
+
 c_light          = 3e8;                  % Speed of light (m/s)
-fc_nom           = 3e9;                  % Nominal S-band carrier (3 GHz -> lambda = 10 cm)
-Bw               = 2.8e6;                % LFM chirp bandwidth (Hz) shared with Section 7 & 8
+fc_nom           = 3e9;                  % Nominal carrier freq (3 GHz -> wavelength = 10 cm)
+Bw               = 2.8e6;                % Chirp bandwidth (Hz)
 dR_m             = c_light / (2 * Bw);   % Derived range resolution (53.6 m)
 enableImagingFig = true;                 % Set false to hide Section 8 imaging figure
 
-% --- Waveform Diversity ECCM Parameters ---
-eccmEnabled      = true;   % Toggle waveform diversity ECCM on/off
+% ECCM Params
+eccmEnabled      = false;   % Toggle waveform diversity ECCM on/off
 numWaveforms     = 8;      % Size of orthogonal waveform library
-crossCorrGain_dB = 25;     % Matched-filter rejection for mismatched waveforms (dB)
-chirpCouplingSec = 0.25;   % Range-Doppler coupling constant (s) for up/down LFM chirps
-chirpGateThresh  = 25;     % Max velocity-compensated range jump on chirp flip (m)
-isSpotJammer     = true;   % false = Barrage Noise (ECCM ineffective); true = Spot Noise
+crossCorrGain_dB = 25;     % Matched filter rejection for mismatched waveforms (dB)
+chirpCouplingSec = 0.25;   % Range-Doppler coupling constant (s) for up/down chirps
+chirpGateThresh  = 25;     % Max allowable range jump on chirp flip (m) before being rejected
+isSpotJammer     = false;   % false = Barrage Noise; true = Spot Noise
 
-dwellCount       = 0;             % Tracks current dwell index for waveform hopping
-tgt2Chirp        = 1;             % Tracks per-target AESA chirp alternation on Target 2
+dwellCount       = 0;             % Current dwell index for waveform hopping
+tgt2Chirp        = 1;             % Tracks per-target chirp alternation on Target 2
 prevTargetObs    = zeros(0, 6);   % Rolling history: [simTime, range, az, chirpSign, rangeRate, hasVel]
 
-%% 3. Built-In Electronically Scanned AESA Radar & GNN Tracker [ORIGINAL]
-radar = radarDataGenerator(1, ... % [ORIGINAL]
+% Radar Setup
+radar = radarDataGenerator(1, ...
     'ScanMode', 'Electronic', ...
     'FieldOfView', [beamwidthAz; 60], ...
-    'RangeResolution', dR_m, ... % [NEW - IMAGING] Coupled to Bw = 2.8 MHz (53.6 m)
+    'RangeResolution', dR_m, ...
     'UpdateRate', dwellRate, ...
     'ReferenceRange', 15000, ...
     'ReferenceRCS', 10, ...
@@ -56,49 +55,45 @@ radar = radarDataGenerator(1, ... % [ORIGINAL]
     'HasElevation', true, ...
     'DetectionCoordinates', 'Body');
 
-% Thresholds in dwell steps (40 Hz, max allowed value = 50): [ORIGINAL]
-% Confirm on 2 hits within 35 dwells (0.875 s); delete after 45 missed dwells (1.125 s) [ORIGINAL]
-tracker = trackerGNN( ... % [ORIGINAL]
+% Confirm on 2 hits within 35 dwells, delete after 45 missed dwells
+tracker = trackerGNN( ... 
     'FilterInitializationFcn', @initcvekf, ...
     'AssignmentThreshold', 160, ...
     'ConfirmationThreshold', [2 35], ...
     'DeletionThreshold', [45 45]);
 
-%% 4. Built-In Tactical Display (theaterPlot) [ORIGINAL]
-tp          = theaterPlot('XLimits', [-1000 11000], 'YLimits', [-6000 6000], 'ZLimits', [-4000 500]); % [ORIGINAL]
-covPlotter  = coveragePlotter(tp, 'DisplayName', 'AESA Beam', 'Color', 'g'); % [ORIGINAL]
-platPlotter = platformPlotter(tp, 'DisplayName', 'True Aircraft', 'Marker', 'd'); % [ORIGINAL]
-detPlotter  = detectionPlotter(tp, 'DisplayName', 'Radar Detections', 'Marker', 's'); % [ORIGINAL]
-jamPlotter  = detectionPlotter(tp, 'DisplayName', 'EW Strobe / Decoy', ... % [ORIGINAL]
+% Radar scope display
+tp          = theaterPlot('XLimits', [-1000 11000], 'YLimits', [-6000 6000], 'ZLimits', [-4000 500]);
+covPlotter  = coveragePlotter(tp, 'DisplayName', 'AESA Beam', 'Color', 'g');
+platPlotter = platformPlotter(tp, 'DisplayName', 'True Aircraft', 'Marker', 'd');
+detPlotter  = detectionPlotter(tp, 'DisplayName', 'Radar Detections', 'Marker', 's');
+jamPlotter  = detectionPlotter(tp, 'DisplayName', 'EW Strobe / Decoy', ...
     'Marker', '^', 'MarkerFaceColor', 'r', 'MarkerEdgeColor', 'r');
-trkPlotter  = trackPlotter(tp, 'DisplayName', 'Confirmed Tracks', 'Marker', 'o'); % [ORIGINAL]
-view(tp.Parent, 90, 90); % Top-down view: North (+X) Up, East (+Y) Right [ORIGINAL]
+trkPlotter  = trackPlotter(tp, 'DisplayName', 'Confirmed Tracks', 'Marker', 'o');
+view(tp.Parent, 90, 90);
 
-%% 5. Simulation Loop
-confirmedTracks = objectTrack.empty; % [ORIGINAL]
-lastEwViz       = zeros(0, 3);       % Keeps decoy/strobe markers visible between sweeps [ORIGINAL]
+% Simulation Loop
+confirmedTracks = objectTrack.empty;
+lastEwViz       = zeros(0, 3);
 
-% --- [NEW - METRICS + IMAGING] Performance & Geometry History Logger ---
+% Logger for metrics
 history = struct('time', [], 'r1', [], 'r2', [], 'az1', [], 'az2', [], 'pos2', zeros(0, 3), ...
                  'snr1_dB', [], 'snr2_dB', [], 'sj2_dB', [], ...
                  'rmse1', [], 'rmse2', [], 'falseTracks', [], 'rejectedDets', []);
 
-while advance(scene) && isvalid(tp.Parent) % [ORIGINAL]
-    simTime = scene.SimulationTime; % [ORIGINAL]
-    targets = targetPoses(radarPlat); % [ORIGINAL]
+while advance(scene) && isvalid(tp.Parent) 
+    simTime = scene.SimulationTime;
+    targets = targetPoses(radarPlat);
 
-    % Generate 3D radar detections (real targets + false alarms) [ORIGINAL]
-    dets = radar(targets, simTime); % [ORIGINAL]
+    % Generate 3D radar detections (real targets or false alarms)
+    dets = radar(targets, simTime);
 
-    % --- Select Active Dwell Waveform & Chirp Polarity ---
     dwellCount = dwellCount + 1;
     activeWfID = mod(dwellCount - 1, numWaveforms) + 1; % Hop orthogonal waveform ID
     chirpSign  = (-1)^dwellCount;                       % Alternate +1 (up) / -1 (down) chirp
     detMeta    = repmat([activeWfID, 12.0, 0.0, chirpSign], numel(dets), 1); % [wfID, snrMargin_dB, chirpBias_m, chirpSign]
 
-    % =====================================================================
-    % [EW MODULE] - Jamming / Deception on Target 2 (Starts at t = 6 s)
-    % =====================================================================
+    % ECM Module
     pullDist  = 0;         % [ORIGINAL]
     rgpoPhase = "STANDBY"; % [ORIGINAL]
     jamStatus = "STANDBY"; % [ORIGINAL]
@@ -169,18 +164,18 @@ while advance(scene) && isvalid(tp.Parent) % [ORIGINAL]
                 lastEwViz = zeros(0, 3); % [ORIGINAL]
             end
 
-        elseif ewMode == "FalseTargets" % [ORIGINAL]
-            if idxTgt2 > 0 % [ORIGINAL]
-                % Two ghost wingmen flying in formation with Target 2 (NED meters) [ORIGINAL]
-                offsets   = [ 600 -1000 0; ... % [ORIGINAL]
+        elseif ewMode == "FalseTargets" % DRFM Mode
+            if idxTgt2 > 0 %
+                % Two ghost wingmen flying in formation with Target 2
+                offsets   = [ 600 -1000 0; ...
                              -500  1100 0];
-                lastEwViz = zeros(size(offsets, 1), 3); % [ORIGINAL]
+                lastEwViz = zeros(size(offsets, 1), 3);
 
-                for g = 1:size(offsets, 1) % [ORIGINAL]
-                    spoofPos             = jamPos + offsets(g, :).'; % [ORIGINAL]
-                    spoofDet             = dets{idxTgt2}; % [ORIGINAL]
-                    spoofDet.Measurement = spoofPos; % [ORIGINAL]
-                    dets{end+1}          = spoofDet; %#ok<SAGROW> [ORIGINAL]
+                for g = 1:size(offsets, 1)
+                    spoofPos             = jamPos + offsets(g, :).';
+                    spoofDet             = dets{idxTgt2};
+                    spoofDet.Measurement = spoofPos;
+                    dets{end+1}          = spoofDet;
                     lastEwViz(g, :)      = spoofPos.'; % [ORIGINAL]
 
                     % Ghosts closer in range than Target 2 must replay a prior

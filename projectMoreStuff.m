@@ -323,7 +323,7 @@ while advance(scene) && isvalid(tp.Parent)
     %  Compute & Record Dwell Performance Metrics ---
     r1      = norm(tgt1.Position);   
     r2      = norm(tgt2.Position);   
-    snr1_dB = 13.2 + 40 * log10(15000 / r1);    Analytical SNR from ReferenceRange
+    snr1_dB = 13.2 + 40 * log10(15000 / r1);    
     snr2_dB = 13.2 + 40 * log10(15000 / r2);   
 
     if ewMode == "NoiseJamming" && simTime >= 6   
@@ -404,7 +404,7 @@ while advance(scene) && isvalid(tp.Parent)
 end
 
 %% 6. Post-Simulation Performance Readout [NEW - METRICS]
-activeMask = history.time >= 6;    Evaluate active EW window (t >= 6 s)
+activeMask = history.time >= 6;    % Evaluate active EW window (t >= 6 s)
 fprintf('\n=== PERFORMANCE SUMMARY (Mode: %s | ECCM: %d) ===\n', ewMode, eccmEnabled);   
 fprintf('Target 1 Continuity: %.1f%% | Mean Position Error: %.1f m\n', ...   
     100 * mean(~isnan(history.rmse1(activeMask))), mean(history.rmse1(activeMask), 'omitnan'));   
